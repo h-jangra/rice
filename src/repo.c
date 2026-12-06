@@ -1667,6 +1667,200 @@ static int apply_tree_to_index(const char *repo, const char *home,
 	return rc;
 }
 
+static int backup_conflict_path(const char *src, char *bak_out, size_t bak_cap);
+
+static void restore_clean_local_and_unmerge(const char *repo, const char *home,
+                                            const char *stash_oid, const char *rel)
+{
+	char *dst = path_join(home, rel);
+	struct stat st;
+	int is_dir = (dst && lstat(dst, &st) == 0 && S_ISDIR(st.st_mode));
+	free(dst);
+
+	if (!is_dir) {
+		char spec[1024];
+		snprintf(spec, sizeof(spec), "%s:%s", stash_oid, rel);
+		char *chk[] = {"cat-file", "-e", spec};
+		if (run_git_quiet(repo, home, NULL, NULL, 3, chk) == 0) {
+			char *co[] = {"-c", "core.bare=false", "checkout", (char *)stash_oid, "--", (char *)rel};
+			run_git_quiet(repo, home, NULL, NULL, 6, co);
+		}
+	}
+	char *rst[] = {"-c", "core.bare=false", "reset", "-q", "HEAD", "--", (char *)rel};
+	run_git_quiet(repo, home, NULL, NULL, 7, rst);
+}
+
+static void next_backup_rel(const char *home, const char *rel, char *out, size_t cap)
+{
+	char *base = path_join(home, rel);
+	if (!base) {
+		snprintf(out, cap, "%s.bak", rel);
+		return;
+	}
+	size_t blen = strlen(base);
+	char *cand = malloc(blen + 16);
+	if (!cand) {
+		free(base);
+		snprintf(out, cap, "%s.bak", rel);
+		return;
+	}
+	for (int idx = 0; idx < 1000; idx++) {
+		if (idx == 0)
+			snprintf(cand, blen + 16, "%s.bak", base);
+		else
+			snprintf(cand, blen + 16, "%s.bak.%d", base, idx);
+		struct stat st;
+		if (lstat(cand, &st) != 0 && errno == ENOENT) {
+			if (idx == 0)
+				snprintf(out, cap, "%s.bak", rel);
+			else
+				snprintf(out, cap, "%s.bak.%d", rel, idx);
+			free(cand);
+			free(base);
+			return;
+		}
+	}
+	free(cand);
+	free(base);
+	snprintf(out, cap, "%s.bak", rel);
+}
+
+static int resolve_stash_conflicts(const char *repo, const char *home, const char *stash_oid)
+{
+	char *diff_args[] = {"-c", "core.bare=false", "-c", "core.quotePath=false",
+	                     "diff", "--name-only", "--diff-filter=U"};
+	char *diff_out = NULL;
+	char **conflicts = NULL;
+	size_t n_conflicts = 0;
+
+	if (run_git_argv(repo, home, 1, &diff_out, 7, diff_args) == 0 && diff_out && diff_out[0] != '\0') {
+		if (split_lines(diff_out, &conflicts, &n_conflicts) != 0) {
+			free(diff_out);
+			return RICE_ERR_GENERAL;
+		}
+	}
+	if (n_conflicts == 0) {
+		free(conflicts);
+		free(diff_out);
+		conflicts = NULL;
+		diff_out = NULL;
+		char base_ref[128];
+		snprintf(base_ref, sizeof(base_ref), "%s^1", stash_oid);
+		char *st_diff[] = {"-c", "core.bare=false", "-c", "core.quotePath=false",
+		                   "diff", "--name-only", base_ref, (char *)stash_oid};
+		if (run_git_argv(repo, home, 1, &diff_out, 8, st_diff) != 0 || !diff_out ||
+		    split_lines(diff_out, &conflicts, &n_conflicts) != 0 || n_conflicts == 0) {
+			free(conflicts);
+			free(diff_out);
+			ui_err("stash apply failed; stash preserved (%s)", stash_oid);
+			ui_info("Recover manually with: git --git-dir=%s --work-tree=%s -c core.bare=false stash apply %s",
+			        repo, home, stash_oid);
+			return RICE_ERR_GENERAL;
+		}
+	}
+
+	int rc = RICE_OK;
+	for (size_t i = 0; i < n_conflicts; i++) {
+		const char *rel = conflicts[i];
+		char *dst = path_join(home, rel);
+		if (!dst) {
+			rc = RICE_ERR_GENERAL;
+			break;
+		}
+
+		char bak_rel[512];
+		next_backup_rel(home, rel, bak_rel, sizeof(bak_rel));
+		fprintf(stderr, "%s⚠%s Conflict detected: %s\n",
+		        ui_color(stderr, UI_CLR_WARN), ui_color(stderr, UI_CLR_RESET), rel);
+
+		char prompt[640];
+		snprintf(prompt, sizeof(prompt),
+		         "Replace with remote version? Existing local version will be backed up to %s",
+		         bak_rel);
+
+		if (!ui_confirm(prompt)) {
+			free(dst);
+			for (size_t j = i; j < n_conflicts; j++)
+				restore_clean_local_and_unmerge(repo, home, stash_oid, conflicts[j]);
+			ui_info("Local version and stash preserved (%s). Run 'git --git-dir=%s --work-tree=%s -c core.bare=false stash apply %s' to resolve later.",
+			        stash_oid, repo, home, stash_oid);
+			rc = RICE_ERR_GENERAL;
+			break;
+		}
+
+		struct stat st;
+		if (!(lstat(dst, &st) == 0 && S_ISDIR(st.st_mode))) {
+			char spec[1024];
+			snprintf(spec, sizeof(spec), "%s:%s", stash_oid, rel);
+			char *chk[] = {"cat-file", "-e", spec};
+			if (run_git_quiet(repo, home, NULL, NULL, 3, chk) == 0) {
+				char *co_local[] = {"-c", "core.bare=false", "checkout", (char *)stash_oid, "--", (char *)rel};
+				if (run_git_quiet(repo, home, NULL, NULL, 6, co_local) != 0) {
+					ui_err("failed to read local version of '%s' from stash", rel);
+					free(dst);
+					rc = RICE_ERR_GENERAL;
+					break;
+				}
+			}
+		}
+
+		char bak_path[4096];
+		if (backup_conflict_path(dst, bak_path, sizeof(bak_path)) != 0) {
+			ui_err("failed to back up '%s': %s", rel, strerror(errno));
+			free(dst);
+			rc = RICE_ERR_FS;
+			break;
+		}
+
+		char *co_rem[] = {"-c", "core.bare=false", "checkout", "HEAD", "--", (char *)rel};
+		if (run_git_quiet(repo, home, NULL, NULL, 6, co_rem) != 0) {
+			ui_err("failed to restore remote version of '%s'", rel);
+			free(dst);
+			rc = RICE_ERR_GENERAL;
+			break;
+		}
+
+		if (lstat(bak_path, &st) != 0 || lstat(dst, &st) != 0) {
+			ui_err("verification failed after replacing '%s'", rel);
+			free(dst);
+			rc = RICE_ERR_FS;
+			break;
+		}
+
+		ui_ok("Backed up %s to %s and restored remote version", rel, bak_rel);
+		free(dst);
+	}
+
+	free(conflicts);
+	free(diff_out);
+	return rc;
+}
+
+static char *stash_find_ref_by_oid(const char *repo, const char *home, const char *oid)
+{
+	char *args[] = {"-c", "core.bare=false", "stash", "list", "--format=%H\t%gd"};
+	char *out = NULL;
+	if (run_git_argv(repo, home, 1, &out, 6, args) != 0 || !out) {
+		free(out);
+		return NULL;
+	}
+	char *save = NULL;
+	char *found = NULL;
+	for (char *line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		char *tab = strchr(line, '\t');
+		if (!tab)
+			continue;
+		*tab++ = '\0';
+		tab[strcspn(tab, "\r")] = '\0';
+		if (strcmp(line, oid) == 0 && tab[0] != '\0') {
+			found = rice_strdup(tab);
+			break;
+		}
+	}
+	free(out);
+	return found;
+}
+
 int cmd_pull(int argc, char **argv)
 {
 	int force = 0;
@@ -1692,10 +1886,33 @@ int cmd_pull(int argc, char **argv)
 	int has_changes = (st_out && st_out[0] != '\0');
 	free(st_out);
 
+	char *stash_oid = NULL;
 	if (has_changes && !force) {
-		ui_err("local uncommitted changes exist; commit or discard before pulling");
-		rc = RICE_ERR_GENERAL;
-		goto out;
+		char *prev_stash = git_read_line(repo, home, 4,
+		                                 (char *[]){"rev-parse", "-q", "--verify", "refs/stash"});
+		char *stash_err = NULL;
+		char *push_args[] = {"-c", "core.bare=false", "stash", "push", "-m", "rice-pull-autostash"};
+		if (run_git_exec(repo, home, 1, &stash_err, NULL, NULL, 6, push_args) != 0) {
+			ui_err("failed to stash local changes");
+			ui_diag(stash_err);
+			free(stash_err);
+			free(prev_stash);
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		free(stash_err);
+
+		stash_oid = git_read_line(repo, home, 4,
+		                          (char *[]){"rev-parse", "-q", "--verify", "refs/stash"});
+		if (!stash_oid || stash_oid[0] == '\0' ||
+		    (prev_stash && strcmp(stash_oid, prev_stash) == 0)) {
+			ui_err("failed to verify created stash");
+			free(prev_stash);
+			free(stash_oid);
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		free(prev_stash);
 	}
 
 	char *br_args[] = {"symbolic-ref", "--short", "HEAD"};
@@ -1704,7 +1921,7 @@ int cmd_pull(int argc, char **argv)
 		ui_err("cannot pull on detached or unborn HEAD");
 		free(branch);
 		rc = RICE_ERR_SOURCE;
-		goto out;
+		goto stash_finish;
 	}
 
 	char *up_args[] = {"rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"};
@@ -1714,7 +1931,7 @@ int cmd_pull(int argc, char **argv)
 		free(branch);
 		free(upstream);
 		rc = RICE_ERR_SOURCE;
-		goto out;
+		goto stash_finish;
 	}
 
 	if (git_fetch_filtered(repo, home, "Pulling", "origin", "origin",
@@ -1722,14 +1939,14 @@ int cmd_pull(int argc, char **argv)
 		free(branch);
 		free(upstream);
 		rc = RICE_ERR_SOURCE;
-		goto out;
+		goto stash_finish;
 	}
 
 	if (is_ancestor(repo, home, upstream, "HEAD")) {
 		ui_ok("Already up to date");
 		free(branch);
 		free(upstream);
-		goto out;
+		goto stash_finish;
 	}
 
 	char local_ref[512];
@@ -1775,6 +1992,38 @@ int cmd_pull(int argc, char **argv)
 	free(up_oid);
 	free(branch);
 	free(upstream);
+
+stash_finish:
+	if (stash_oid) {
+		if (rc != RICE_OK) {
+			ui_warn("local changes preserved in git stash (%s)", stash_oid);
+		} else {
+			char *apply_err = NULL;
+			char *apply_args[] = {"-c", "core.bare=false", "stash", "apply", stash_oid};
+			if (run_git_exec(repo, home, 1, &apply_err, NULL, NULL, 5, apply_args) != 0) {
+				free(apply_err);
+				rc = resolve_stash_conflicts(repo, home, stash_oid);
+				if (rc == RICE_OK) {
+					char *stash_ref = stash_find_ref_by_oid(repo, home, stash_oid);
+					if (stash_ref) {
+						char *drop_args[] = {"-c", "core.bare=false", "stash", "drop", stash_ref};
+						run_git_quiet(repo, home, NULL, NULL, 5, drop_args);
+						free(stash_ref);
+					}
+				}
+			} else {
+				free(apply_err);
+				char *stash_ref = stash_find_ref_by_oid(repo, home, stash_oid);
+				if (stash_ref) {
+					char *drop_args[] = {"-c", "core.bare=false", "stash", "drop", stash_ref};
+					run_git_quiet(repo, home, NULL, NULL, 5, drop_args);
+					free(stash_ref);
+				}
+				ui_ok("Reapplied stashed local changes");
+			}
+		}
+		free(stash_oid);
+	}
 out:
 	free(home);
 	free(repo);
@@ -2077,9 +2326,120 @@ static const char *find_head_oid(const struct head_oid_entry *entries, size_t n,
 	return NULL;
 }
 
-static int restore_file_list(const char *home, const char *repo,
-                             char **files, size_t n_files, int prompt_overwrite)
+static int backup_conflict_path(const char *src, char *bak_out, size_t bak_cap)
 {
+	size_t slen = strlen(src);
+	char *bak = malloc(slen + 16);
+	if (!bak)
+		return -1;
+
+	for (int idx = 0; idx < 1000; idx++) {
+		if (idx == 0)
+			snprintf(bak, slen + 16, "%s.bak", src);
+		else
+			snprintf(bak, slen + 16, "%s.bak.%d", src, idx);
+
+		struct stat bst;
+		if (lstat(bak, &bst) == 0)
+			continue;
+		if (errno != ENOENT) {
+			free(bak);
+			return -1;
+		}
+
+		/* Atomic no-clobber for regular files/symlinks; rename fallback for dirs/EXDEV */
+		if (link(src, bak) == 0) {
+			if (unlink(src) != 0) {
+				int saved = errno;
+				unlink(bak);
+				errno = saved;
+				free(bak);
+				return -1;
+			}
+			if (bak_out && bak_cap > 0)
+				snprintf(bak_out, bak_cap, "%s", bak);
+			free(bak);
+			return 0;
+		}
+		if (errno == EEXIST)
+			continue;
+		if (errno == EPERM || errno == EXDEV || errno == EMLINK) {
+			if (rename(src, bak) == 0) {
+				if (bak_out && bak_cap > 0)
+					snprintf(bak_out, bak_cap, "%s", bak);
+				free(bak);
+				return 0;
+			}
+		}
+		free(bak);
+		return -1;
+	}
+
+	errno = EEXIST;
+	free(bak);
+	return -1;
+}
+
+static void restore_group_key(const char *rel, char *buf, size_t cap)
+{
+	const char *slash = NULL;
+	if (strncmp(rel, ".config/", 8) == 0 && rel[8] != '\0')
+		slash = strchr(rel + 8, '/');
+	else
+		slash = strchr(rel, '/');
+
+	size_t len = slash ? (size_t)(slash - rel) : strlen(rel);
+	if (len >= cap)
+		len = cap - 1;
+	memcpy(buf, rel, len);
+	buf[len] = '\0';
+}
+
+static void print_restored_groups(char *const *missing, size_t n_missing)
+{
+	if (n_missing == 0)
+		return;
+
+	struct {
+		char key[256];
+		size_t count;
+	} *groups = calloc(n_missing, sizeof(*groups));
+	if (!groups)
+		return;
+
+	size_t n_groups = 0;
+	for (size_t i = 0; i < n_missing; i++) {
+		char key[256];
+		restore_group_key(missing[i], key, sizeof(key));
+		size_t g = 0;
+		for (; g < n_groups; g++) {
+			if (strcmp(groups[g].key, key) == 0)
+				break;
+		}
+		if (g == n_groups) {
+			memcpy(groups[n_groups].key, key, sizeof(key));
+			groups[n_groups].count = 1;
+			n_groups++;
+		} else {
+			groups[g].count++;
+		}
+	}
+
+	for (size_t i = 0; i < n_groups; i++) {
+		if (groups[i].count == 1)
+			ui_ok("Restored %s", groups[i].key);
+		else
+			ui_ok("Restored %s (%zu files)", groups[i].key, groups[i].count);
+	}
+	free(groups);
+}
+
+static int restore_file_list(const char *home, const char *repo,
+                             char **files, size_t n_files, int prompt_overwrite,
+                             size_t *n_restored_out)
+{
+	if (n_restored_out)
+		*n_restored_out = 0;
 	if (n_files == 0)
 		return RICE_OK;
 
@@ -2255,30 +2615,31 @@ static int restore_file_list(const char *home, const char *repo,
 	}
 
 	if (n_conflicts > 0) {
-		ui_warn("conflicting files in HOME (preserved):");
 		for (size_t i = 0; i < n_conflicts; i++)
-			fprintf(stderr, "  %s\n", conflicts[i]);
-		if (prompt_overwrite && ui_confirm("Overwrite and back up existing files (.bak)?")) {
+			fprintf(stderr, "Conflict: %s\n", conflicts[i]);
+
+		char prompt[512];
+		if (n_conflicts == 1)
+			snprintf(prompt, sizeof(prompt),
+			         "Back up existing file to %s.bak and replace?", conflicts[0]);
+		else
+			snprintf(prompt, sizeof(prompt),
+			         "Back up %zu existing files (.bak) and replace?", n_conflicts);
+
+		if (prompt_overwrite && ui_confirm(prompt)) {
 			for (size_t i = 0; i < n_conflicts; i++) {
 				char *src = path_join(home, conflicts[i]);
-				size_t blen = src ? strlen(src) + 5 : 0;
-				char *bak = blen ? malloc(blen) : NULL;
-				if (!src || !bak) {
-					free(src);
-					free(bak);
+				if (!src) {
 					rc = RICE_ERR_GENERAL;
 					goto cleanup;
 				}
-				snprintf(bak, blen, "%s.bak", src);
-				if (rename(src, bak) != 0) {
+				if (backup_conflict_path(src, NULL, 0) != 0) {
 					ui_err("failed to back up '%s': %s", conflicts[i], strerror(errno));
 					free(src);
-					free(bak);
 					rc = RICE_ERR_FS;
 					goto cleanup;
 				}
 				free(src);
-				free(bak);
 				missing[n_missing++] = conflicts[i];
 			}
 		} else {
@@ -2320,8 +2681,8 @@ static int restore_file_list(const char *home, const char *repo,
 				index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 0);
 		}
 
-		if (run_git_quiet(repo, home, "Restoring", "restore failed",
-		                  (int)(3 + n_missing), co_args) != 0) {
+		if (run_git_quiet_target(repo, home, "Restoring", "dotfiles", "restore failed",
+		                         (int)(3 + n_missing), co_args) != 0) {
 			if (n_restore_skipped > 0)
 				index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 1);
 			rc = RICE_ERR_GENERAL;
@@ -2333,6 +2694,10 @@ static int restore_file_list(const char *home, const char *repo,
 		free(co_args);
 		if (rc != RICE_OK)
 			goto cleanup;
+
+		print_restored_groups(missing, n_missing);
+		if (n_restored_out)
+			*n_restored_out = n_missing;
 	}
 
 cleanup:
@@ -2376,9 +2741,14 @@ int cmd_restore(int argc, char **argv)
 		goto out;
 	}
 
-	rc = restore_file_list(home, repo, files, n_files, 0);
-	if (rc == RICE_OK)
-		ui_ok("Restored dotfiles");
+	size_t n_restored = 0;
+	rc = restore_file_list(home, repo, files, n_files, 1, &n_restored);
+	if (rc == RICE_OK) {
+		if (n_restored > 0)
+			ui_ok("Restored %zu %s", n_restored, n_restored == 1 ? "file" : "files");
+		else
+			ui_ok("All dotfiles up to date");
+	}
 
 	free(files);
 	free(tree_out);
@@ -2512,7 +2882,7 @@ int repo_install_package(const char *name)
 		goto free_matches;
 	}
 
-	rc = restore_file_list(home, repo, files, n_files, 1);
+	rc = restore_file_list(home, repo, files, n_files, 1, NULL);
 	if (rc == RICE_OK)
 		ui_ok("Installed %zu file(s) from repository (%s)", n_files, selected);
 

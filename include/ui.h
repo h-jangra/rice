@@ -61,6 +61,8 @@ void ui_progress_start(struct ui_progress *p, const char *label, const char *tar
 void ui_progress_update(struct ui_progress *p, long long done, long long total);
 void ui_progress_pct(struct ui_progress *p, int pct);
 void ui_progress_finish(struct ui_progress *p, int ok, const char *msg);
+size_t ui_format_progress_line(const struct ui_progress *p, int max_cols,
+                               int use_color, char *out, size_t cap);
 
 /* Command help registry and renderers */
 enum cmd_group {

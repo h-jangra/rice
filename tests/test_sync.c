@@ -5,7 +5,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static int run_with_stdin(char *const argv[], const char *input)
+{
+	int fds[2];
+	assert(pipe(fds) == 0);
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		dup2(fds[0], STDIN_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(fds[0]);
+	if (input) {
+		size_t len = strlen(input);
+		assert(write(fds[1], input, len) == (ssize_t)len);
+	}
+	close(fds[1]);
+	int st = 0;
+	assert(waitpid(pid, &st, 0) == pid);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
 
 static void write_text(const char *path, const char *text)
 {
@@ -34,6 +60,8 @@ static void test_metadata_only_pull(void)
 
 	char *mk_rem[] = {"git", "init", "--bare", rem, NULL};
 	assert(run_process(mk_rem) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
 
 	/* Seed remote with .bashrc = v1 */
 	char cmd[2048];
@@ -173,6 +201,8 @@ static void test_two_machine_per_machine_tracking(void)
 
 	char *mk_rem[] = {"git", "init", "--bare", rem, NULL};
 	assert(run_process(mk_rem) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
 	char *flt[] = {"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL};
 	assert(run_process(flt) == 0);
 
@@ -348,6 +378,8 @@ static void test_legacy_migration_and_nondestructive_sync(void)
 
 	char *mk_rem[] = {"git", "init", "--bare", rem, NULL};
 	assert(run_process(mk_rem) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
 	char *flt[] = {"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL};
 	assert(run_process(flt) == 0);
 
@@ -473,6 +505,8 @@ static void test_subdir_cwd_migration_and_status(void)
 
 	char *mk_rem[] = {"git", "init", "--bare", rem, NULL};
 	assert(run_process(mk_rem) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
 	char *flt[] = {"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL};
 	assert(run_process(flt) == 0);
 
@@ -580,8 +614,245 @@ static void test_subdir_cwd_migration_and_status(void)
 	rm_rf_test(root);
 }
 
+static void test_pull_autostash(void)
+{
+	char tmpl[] = "/tmp/rice-autostash-XXXXXX";
+	char *root = mkdtemp(tmpl);
+	assert(root != NULL);
+
+	char *rem = path_join(root, "rem.git");
+	char *peer = path_join(root, "peer");
+	char *home = path_join(root, "home");
+	assert(mkdir_p(peer) == 0 && mkdir_p(home) == 0);
+
+	char *mk_rem[] = {"git", "init", "--bare", rem, NULL};
+	assert(run_process(mk_rem) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rem, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
+
+	char cmd[2048];
+	snprintf(cmd, sizeof(cmd),
+	         "git init '%s' && "
+	         "git -C '%s' config user.name P && "
+	         "git -C '%s' config user.email p@e && "
+	         "printf 'base\\n' > '%s/.bashrc' && "
+	         "git -C '%s' add .bashrc && "
+	         "git -C '%s' commit -m init && "
+	         "git -C '%s' branch -M main && "
+	         "git -C '%s' push '%s' main && "
+	         "git --git-dir='%s' symbolic-ref HEAD refs/heads/main",
+	         peer, peer, peer, peer, peer, peer, peer, peer, rem, rem);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	assert(setenv("HOME", home, 1) == 0);
+	assert(run_process((char *[]){"./rice", "init", rem, NULL}) == RICE_OK);
+	assert(run_process((char *[]){"./rice", "restore", NULL}) == RICE_OK);
+
+	char *rice_dir = path_join(home, ".rice");
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "config", "user.name", "T", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "config", "user.email", "t@e", NULL}) == 0);
+
+	/* Unrelated untracked files & dirs in $HOME must remain untouched */
+	char *ssh_dir = path_join(home, ".ssh");
+	char *docs_dir = path_join(home, "Documents");
+	assert(mkdir_p(ssh_dir) == 0 && mkdir_p(docs_dir) == 0);
+	char *ssh_key = path_join(ssh_dir, "id_test");
+	char *doc_note = path_join(docs_dir, "note.txt");
+	write_text(ssh_key, "keep-ssh\n");
+	write_text(doc_note, "keep-doc\n");
+
+	/* Pre-existing user stash must never be dropped */
+	char *bashrc = path_join(home, ".bashrc");
+	write_text(bashrc, "user-stash\n");
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home,
+	                               "-c", "core.bare=false", "stash", "push", "-m", "user-keep", NULL}) == 0);
+
+	/* 1. Tracked modification + staged new file + remote update on another file */
+	write_text(bashrc, "local-edit\n");
+	char *staged_new = path_join(home, ".staged_new");
+	write_text(staged_new, "staged-content\n");
+	assert(run_process((char *[]){"./rice", "add", staged_new, NULL}) == RICE_OK);
+
+	snprintf(cmd, sizeof(cmd),
+	         "printf 'rem-file\\n' > '%s/.rem_file' && "
+	         "git -C '%s' add .rem_file && "
+	         "git -C '%s' commit -m rem-upd && "
+	         "git -C '%s' push '%s' main",
+	         peer, peer, peer, peer, rem);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	assert(run_process((char *[]){"./rice", "pull", NULL}) == RICE_OK);
+
+	/* Tracked edit, staged file, unrelated untracked files, .rice, and user stash are all intact */
+	char buf[128] = {0};
+	FILE *f = fopen(bashrc, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-edit\n") == 0);
+	fclose(f);
+	f = fopen(staged_new, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "staged-content\n") == 0);
+	fclose(f);
+	f = fopen(ssh_key, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "keep-ssh\n") == 0);
+	fclose(f);
+	f = fopen(doc_note, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "keep-doc\n") == 0);
+	fclose(f);
+	assert(file_exists(rice_dir) == 1);
+
+	char *st_list = NULL;
+	assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "list", NULL}, &st_list) == 0);
+	assert(st_list && strstr(st_list, "user-keep") != NULL && strstr(st_list, "rice-pull-autostash") == NULL);
+	free(st_list);
+
+	/* 2. Pull failure preserves the created stash */
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "remote", "set-url", "origin", "/nonexistent/rem.git", NULL}) == 0);
+	assert(run_process((char *[]){"./rice", "pull", NULL}) != RICE_OK);
+	st_list = NULL;
+	assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "list", NULL}, &st_list) == 0);
+	assert(st_list && strstr(st_list, "rice-pull-autostash") != NULL && strstr(st_list, "user-keep") != NULL);
+	free(st_list);
+
+	/* Restore remote URL and pop the preserved stash back */
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "remote", "set-url", "origin", rem, NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home,
+	                               "-c", "core.bare=false", "stash", "pop", NULL}) == 0);
+
+	/* 3. Stash apply conflict: EOF / declined / accepted / collision / multi-conflict / backup failure */
+	snprintf(cmd, sizeof(cmd),
+	         "printf 'remote-clash\\n' > '%s/.bashrc' && "
+	         "git -C '%s' add .bashrc && "
+	         "git -C '%s' commit -m clash && "
+	         "git -C '%s' push '%s' main",
+	         peer, peer, peer, peer, rem);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	/* 3a. Non-interactive EOF preserves local file & stash */
+	write_text(bashrc, "local-clash\n");
+	assert(run_process((char *[]){"./rice", "pull", NULL}) != RICE_OK);
+	f = fopen(bashrc, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-clash\n") == 0);
+	fclose(f);
+	st_list = NULL;
+	assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "list", NULL}, &st_list) == 0);
+	assert(st_list && strstr(st_list, "rice-pull-autostash") != NULL && strstr(st_list, "user-keep") != NULL);
+	free(st_list);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "drop", "stash@{0}", NULL}) == 0);
+
+	/* 3b. Declined ('n') preserves local file & stash */
+	snprintf(cmd, sizeof(cmd),
+	         "printf 'remote-clash2\\n' > '%s/.bashrc' && "
+	         "git -C '%s' add .bashrc && "
+	         "git -C '%s' commit -m clash2 && "
+	         "git -C '%s' push '%s' main",
+	         peer, peer, peer, peer, rem);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	write_text(bashrc, "local-clash2\n");
+	assert(run_with_stdin((char *[]){"./rice", "pull", NULL}, "n\n") != RICE_OK);
+	f = fopen(bashrc, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-clash2\n") == 0);
+	fclose(f);
+	st_list = NULL;
+	assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "list", NULL}, &st_list) == 0);
+	assert(st_list && strstr(st_list, "rice-pull-autostash") != NULL);
+	free(st_list);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "drop", "stash@{0}", NULL}) == 0);
+
+	/* 3c. Accepted ('y') backs up to .bak, restores remote version, and drops pull stash */
+	snprintf(cmd, sizeof(cmd),
+	         "printf 'remote-clash3\\n' > '%s/.bashrc' && "
+	         "git -C '%s' add .bashrc && "
+	         "git -C '%s' commit -m clash3 && "
+	         "git -C '%s' push '%s' main",
+	         peer, peer, peer, peer, rem);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	write_text(bashrc, "local-clash3\n");
+	assert(run_with_stdin((char *[]){"./rice", "pull", NULL}, "y\n") == RICE_OK);
+	char *bak0 = path_join(home, ".bashrc.bak");
+	f = fopen(bak0, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-clash3\n") == 0);
+	fclose(f);
+	f = fopen(bashrc, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "remote-clash3\n") == 0);
+	fclose(f);
+	st_list = NULL;
+	assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "list", NULL}, &st_list) == 0);
+	assert(st_list && strstr(st_list, "user-keep") != NULL && strstr(st_list, "rice-pull-autostash") == NULL);
+	free(st_list);
+
+	/* 3d. Multiple conflicts + existing .bashrc.bak collision -> .bak.1 & .rem_file.bak */
+	char *rem_file = path_join(home, ".rem_file");
+	assert(run_process((char *[]){"./rice", "restore", NULL}) == RICE_OK);
+	snprintf(cmd, sizeof(cmd),
+	         "printf 'remote-m1\\n' > '%s/.bashrc' && "
+	         "printf 'remote-m2\\n' > '%s/.rem_file' && "
+	         "git -C '%s' add .bashrc .rem_file && "
+	         "git -C '%s' commit -m multi && "
+	         "git -C '%s' push '%s' main",
+	         peer, peer, peer, peer, peer, rem);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	write_text(bashrc, "local-m1\n");
+	write_text(rem_file, "local-m2\n");
+	assert(run_with_stdin((char *[]){"./rice", "pull", NULL}, "y\ny\n") == RICE_OK);
+	char *bak1 = path_join(home, ".bashrc.bak.1");
+	char *rem_bak = path_join(home, ".rem_file.bak");
+	f = fopen(bak0, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-clash3\n") == 0);
+	fclose(f);
+	f = fopen(bak1, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-m1\n") == 0);
+	fclose(f);
+	f = fopen(rem_bak, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "local-m2\n") == 0);
+	fclose(f);
+	f = fopen(bashrc, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "remote-m1\n") == 0);
+	fclose(f);
+	f = fopen(rem_file, "r");
+	assert(f && fgets(buf, sizeof(buf), f) && strcmp(buf, "remote-m2\n") == 0);
+	fclose(f);
+	free(rem_bak);
+	free(bak1);
+	free(bak0);
+	free(rem_file);
+
+	/* 3e. Backup failure (read-only home for non-root) aborts safely and preserves stash */
+	if (geteuid() != 0) {
+		snprintf(cmd, sizeof(cmd),
+		         "printf 'remote-ro\\n' > '%s/.bashrc' && "
+		         "git -C '%s' add .bashrc && "
+		         "git -C '%s' commit -m ro && "
+		         "git -C '%s' push '%s' main",
+		         peer, peer, peer, peer, rem);
+		assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+		write_text(bashrc, "local-ro\n");
+		assert(chmod(home, 0555) == 0);
+		assert(run_with_stdin((char *[]){"./rice", "pull", NULL}, "y\n") != RICE_OK);
+		assert(chmod(home, 0755) == 0);
+		st_list = NULL;
+		assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "-c", "core.bare=false", "stash", "list", NULL}, &st_list) == 0);
+		assert(st_list && strstr(st_list, "rice-pull-autostash") != NULL);
+		free(st_list);
+	}
+
+	free(staged_new);
+	free(bashrc);
+	free(doc_note);
+	free(ssh_key);
+	free(docs_dir);
+	free(ssh_dir);
+	free(rice_dir);
+	free(home);
+	free(peer);
+	free(rem);
+	rm_rf_test(root);
+}
+
 int main(void)
 {
+	assert(freopen("/dev/null", "r", stdin) != NULL);
 	char home_tmpl[] = "/tmp/rice-p3-home-XXXXXX";
 	char remote_tmpl[] = "/tmp/rice-p3-remote-XXXXXX";
 	char *fake_home = mkdtemp(home_tmpl);
@@ -653,6 +924,7 @@ int main(void)
 	test_two_machine_per_machine_tracking();
 	test_legacy_migration_and_nondestructive_sync();
 	test_subdir_cwd_migration_and_status();
+	test_pull_autostash();
 	printf("test_sync: all tests passed\n");
 	return 0;
 }

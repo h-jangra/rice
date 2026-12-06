@@ -131,6 +131,28 @@ static void test_subprocess_failures_and_progress(void)
 	ui_progress_finish(&bar, 1, NULL);
 	assert(bar.active == 0);
 
+	/* UTF-8 + ANSI progress line formatting and narrow-width truncation */
+	struct ui_progress utf8_sp;
+	ui_spinner_start(&utf8_sp, "Restoring", ".caf\xc3\xa9-long-target");
+	char fmt_buf[256];
+	ui_format_progress_line(&utf8_sp, 14, 1, fmt_buf, sizeof(fmt_buf));
+	assert(strstr(fmt_buf, "\033[0m") != NULL);
+	/* Verify no truncated/invalid UTF-8 sequences */
+	for (size_t i = 0; fmt_buf[i] != '\0'; i++) {
+		unsigned char b = (unsigned char)fmt_buf[i];
+		if ((b & 0xE0) == 0xC0)
+			assert((fmt_buf[i + 1] & 0xC0) == 0x80), i += 1;
+		else if ((b & 0xF0) == 0xE0)
+			assert((fmt_buf[i + 1] & 0xC0) == 0x80 && (fmt_buf[i + 2] & 0xC0) == 0x80), i += 2;
+	}
+	struct ui_progress narrow_bar;
+	ui_progress_start(&narrow_bar, "Copying", "file");
+	ui_progress_pct(&narrow_bar, 50);
+	ui_format_progress_line(&narrow_bar, 8, 0, fmt_buf, sizeof(fmt_buf));
+	assert(fmt_buf[0] != '\0');
+	ui_progress_finish(&utf8_sp, 1, NULL);
+	ui_progress_finish(&narrow_bar, 1, NULL);
+
 	/* Large (>64KB) file copy exercises progress path + exact copy */
 	char tmpl[] = "/tmp/rice-ui-prog-XXXXXX";
 	char *dir = mkdtemp(tmpl);

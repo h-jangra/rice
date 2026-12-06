@@ -6,7 +6,32 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static int run_with_stdin(char *const argv[], const char *input)
+{
+	int fds[2];
+	assert(pipe(fds) == 0);
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		dup2(fds[0], STDIN_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(fds[0]);
+	if (input) {
+		size_t len = strlen(input);
+		assert(write(fds[1], input, len) == (ssize_t)len);
+	}
+	close(fds[1]);
+	int st = 0;
+	assert(waitpid(pid, &st, 0) == pid);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
 
 static void write_text(const char *path, const char *text)
 {
@@ -33,6 +58,7 @@ static void rm_rf_test(const char *path)
 
 int main(void)
 {
+	assert(freopen("/dev/null", "r", stdin) != NULL);
 	char home1_tmpl[] = "/tmp/rice-p4-h1-XXXXXX";
 	char rem_tmpl[] = "/tmp/rice-p4-rem-XXXXXX";
 	char home2_tmpl[] = "/tmp/rice-p4-h2-XXXXXX";
@@ -142,10 +168,78 @@ int main(void)
 
 	/* Removing conflicting symlink lets restore recreate missing .bashrc */
 	assert(unlink(bashrc2) == 0);
-	assert(run_process(rs_argv) == RICE_OK);
+	char *rs_cap = NULL;
+	assert(run_process_capture(rs_argv, &rs_cap) == RICE_OK);
+	assert(rs_cap && strstr(rs_cap, "Restored .bashrc") != NULL);
+	assert(strstr(rs_cap, "Restored 1 file") != NULL);
+	free(rs_cap);
 	assert(path_is_symlink(bashrc2) == 0);
 	read_text(bashrc2, buf, sizeof(buf));
 	assert(strcmp(buf, "repo-bashrc\n") == 0);
+
+	/* Up-to-date restore reports All dotfiles up to date */
+	rs_cap = NULL;
+	assert(run_process_capture(rs_argv, &rs_cap) == RICE_OK);
+	assert(rs_cap && strstr(rs_cap, "All dotfiles up to date") != NULL);
+	free(rs_cap);
+
+	/* Declined prompt ('n') and EOF preserve conflict */
+	write_text(bashrc2, "local-decline\n");
+	assert(run_with_stdin(rs_argv, "n\n") != RICE_OK);
+	read_text(bashrc2, buf, sizeof(buf));
+	assert(strcmp(buf, "local-decline\n") == 0);
+	assert(run_with_stdin(rs_argv, NULL) != RICE_OK);
+	read_text(bashrc2, buf, sizeof(buf));
+	assert(strcmp(buf, "local-decline\n") == 0);
+
+	/* Accepted prompt ('y') backs up to .bak and replaces file; existing .bak/.bak.1 are never overwritten */
+	assert(run_with_stdin(rs_argv, "y\n") == RICE_OK);
+	read_text(bashrc2, buf, sizeof(buf));
+	assert(strcmp(buf, "repo-bashrc\n") == 0);
+	char *bak0 = path_join(home2, ".bashrc.bak");
+	read_text(bak0, buf, sizeof(buf));
+	assert(strcmp(buf, "local-decline\n") == 0);
+
+	/* Existing .bashrc.bak (file) -> .bashrc.bak.1 */
+	write_text(bashrc2, "local-second\n");
+	assert(run_with_stdin(rs_argv, "y\n") == RICE_OK);
+	read_text(bak0, buf, sizeof(buf));
+	assert(strcmp(buf, "local-decline\n") == 0);
+	char *bak1 = path_join(home2, ".bashrc.bak.1");
+	read_text(bak1, buf, sizeof(buf));
+	assert(strcmp(buf, "local-second\n") == 0);
+
+	/* Existing .bashrc.bak.2 as dangling symlink -> .bashrc.bak.3 */
+	char *bak2 = path_join(home2, ".bashrc.bak.2");
+	char *bak3 = path_join(home2, ".bashrc.bak.3");
+	assert(symlink("/nonexistent/dangling-bak", bak2) == 0);
+	assert(unlink(bashrc2) == 0);
+	assert(mkdir_p(bashrc2) == 0); /* conflicting directory */
+	assert(run_with_stdin(rs_argv, "y\n") == RICE_OK);
+	assert(path_is_symlink(bak2) == 1);
+	struct stat b3_st;
+	assert(lstat(bak3, &b3_st) == 0 && S_ISDIR(b3_st.st_mode));
+	read_text(bashrc2, buf, sizeof(buf));
+	assert(strcmp(buf, "repo-bashrc\n") == 0);
+
+	/* Backup rename failure (read-only home2 for non-root) aborts without replacing conflict */
+	if (geteuid() != 0) {
+		write_text(bashrc2, "local-ro\n");
+		assert(chmod(home2, 0555) == 0);
+		assert(run_with_stdin(rs_argv, "y\n") != RICE_OK);
+		assert(chmod(home2, 0755) == 0);
+		read_text(bashrc2, buf, sizeof(buf));
+		assert(strcmp(buf, "local-ro\n") == 0);
+		assert(run_with_stdin(rs_argv, "y\n") == RICE_OK);
+	}
+	assert(rmdir(bak3) == 0);
+	assert(unlink(bak2) == 0);
+	assert(unlink(bak1) == 0);
+	assert(unlink(bak0) == 0);
+	free(bak3);
+	free(bak2);
+	free(bak1);
+	free(bak0);
 
 	/* Doctor succeeds and reports tools (including sha256sum) + branch */
 	char *doc_out = NULL;

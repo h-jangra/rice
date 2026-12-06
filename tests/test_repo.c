@@ -657,6 +657,7 @@ static void test_path_handling_and_list(void)
 
 int main(void)
 {
+	assert(freopen("/dev/null", "r", stdin) != NULL);
 	char tmpl[] = "/tmp/rice-p2-XXXXXX";
 	char *fake_home = mkdtemp(tmpl);
 	assert(fake_home != NULL);

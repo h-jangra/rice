@@ -342,6 +342,142 @@ static void copy_trunc(char *dst, size_t cap, const char *src)
 	dst[len] = '\0';
 }
 
+static size_t utf8_char_len(unsigned char c)
+{
+	if (c < 0x80)
+		return 1;
+	if ((c & 0xE0) == 0xC0)
+		return 2;
+	if ((c & 0xF0) == 0xE0)
+		return 3;
+	if ((c & 0xF8) == 0xF0)
+		return 4;
+	return 1;
+}
+
+/* Copy src into out, clamping display width to max_cols without splitting UTF-8
+   characters or counting ANSI CSI escape sequences toward display width. */
+static size_t copy_ansi_utf8_cols(const char *src, int max_cols, int use_color,
+                                  char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return 0;
+	if (!src || max_cols <= 0) {
+		out[0] = '\0';
+		return 0;
+	}
+
+	size_t si = 0, oi = 0;
+	int cols = 0;
+	int truncated = 0;
+	while (src[si] != '\0') {
+		unsigned char c = (unsigned char)src[si];
+		if (c == '\033' && src[si + 1] == '[') {
+			size_t end = si + 2;
+			while (src[end] != '\0' && (src[end] < '@' || src[end] > '~'))
+				end++;
+			if (src[end] != '\0')
+				end++;
+			size_t seq_len = end - si;
+			if (oi + seq_len >= cap)
+				break;
+			memcpy(out + oi, src + si, seq_len);
+			oi += seq_len;
+			si = end;
+			continue;
+		}
+
+		size_t clen = utf8_char_len(c);
+		for (size_t k = 1; k < clen; k++) {
+			if ((src[si + k] & 0xC0) != 0x80) {
+				clen = k;
+				break;
+			}
+		}
+		if (cols + 1 > max_cols || oi + clen >= cap) {
+			truncated = 1;
+			break;
+		}
+		memcpy(out + oi, src + si, clen);
+		oi += clen;
+		si += clen;
+		cols++;
+	}
+
+	if (truncated && use_color) {
+		size_t rlen = strlen(UI_CLR_RESET);
+		if (oi + rlen < cap) {
+			memcpy(out + oi, UI_CLR_RESET, rlen);
+			oi += rlen;
+		}
+	}
+	out[oi] = '\0';
+	return oi;
+}
+
+size_t ui_format_progress_line(const struct ui_progress *p, int max_cols,
+                               int use_color, char *out, size_t cap)
+{
+	if (!p || !out || cap == 0)
+		return 0;
+	if (max_cols < 1)
+		max_cols = 1;
+
+	const char *c_head = use_color ? UI_CLR_HEAD : "";
+	const char *c_dim = use_color ? UI_CLR_DIM : "";
+	const char *c_rst = use_color ? UI_CLR_RESET : "";
+
+	char raw[1024];
+	if (p->is_bar && p->last_pct >= 0) {
+		int bar_w = 20;
+		if (max_cols < 50)
+			bar_w = 10;
+		if (max_cols < 25)
+			bar_w = 5;
+		if (bar_w < 1)
+			bar_w = 1;
+		int filled = (p->last_pct * bar_w) / 100;
+		if (filled < 0)
+			filled = 0;
+		if (filled > bar_w)
+			filled = bar_w;
+
+		char bar[256];
+		size_t pos = 0;
+		pos += (size_t)snprintf(bar + pos, sizeof(bar) - pos, "%s", c_head);
+		for (int i = 0; i < filled && pos + 4 < sizeof(bar); i++) {
+			memcpy(bar + pos, "━", 3);
+			pos += 3;
+		}
+		pos += (size_t)snprintf(bar + pos, sizeof(bar) - pos, "%s", c_dim);
+		for (int i = filled; i < bar_w && pos + 4 < sizeof(bar); i++) {
+			memcpy(bar + pos, "░", 3);
+			pos += 3;
+		}
+		snprintf(bar + pos, sizeof(bar) - pos, "%s", c_rst);
+
+		if (p->target[0] != '\0')
+			snprintf(raw, sizeof(raw), "%s %3d%% %s %s",
+			         bar, p->last_pct, p->label, p->target);
+		else
+			snprintf(raw, sizeof(raw), "%s %3d%% %s",
+			         bar, p->last_pct, p->label);
+	} else {
+		static const char *const spin_frames[] = {
+			"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
+		};
+		const char *frame = spin_frames[p->tick % 10];
+		if (p->target[0] != '\0')
+			snprintf(raw, sizeof(raw), "%s%s%s %s %s...",
+			         c_head, frame, c_rst, p->label, p->target);
+		else
+			snprintf(raw, sizeof(raw), "%s%s%s %s...",
+			         c_head, frame, c_rst, p->label);
+	}
+
+	return copy_ansi_utf8_cols(raw, max_cols, use_color, out, cap);
+}
+
 static void draw_progress_line(const struct ui_progress *p)
 {
 	if (!p->active || !p->is_tty)
@@ -349,39 +485,10 @@ static void draw_progress_line(const struct ui_progress *p)
 
 	int width = ui_term_width(stderr);
 	int max_cols = (width > 1) ? width - 1 : 79;
-	char line[512];
+	char line[1024];
+	ui_format_progress_line(p, max_cols, ui_use_color(stderr), line, sizeof(line));
 
-	if (p->is_bar && p->last_pct >= 0) {
-		int bar_w = 20;
-		if (max_cols < 50)
-			bar_w = 10;
-		int filled = (p->last_pct * bar_w) / 100;
-		if (filled > bar_w)
-			filled = bar_w;
-		char bar[24];
-		for (int i = 0; i < bar_w; i++)
-			bar[i] = (i < filled) ? '=' : ' ';
-		bar[bar_w] = '\0';
-		if (p->target[0] != '\0')
-			snprintf(line, sizeof(line), "[%s] %3d%% %s %s",
-			         bar, p->last_pct, p->label, p->target);
-		else
-			snprintf(line, sizeof(line), "[%s] %3d%% %s",
-			         bar, p->last_pct, p->label);
-	} else {
-		static const char spin_chars[] = "|/-\\";
-		char ch = spin_chars[p->tick % 4];
-		if (p->target[0] != '\0')
-			snprintf(line, sizeof(line), "[%c] %s %s...", ch, p->label, p->target);
-		else
-			snprintf(line, sizeof(line), "[%c] %s...", ch, p->label);
-	}
-
-	if ((int)strlen(line) > max_cols)
-		line[max_cols] = '\0';
-
-	fprintf(stderr, "\r\033[K%s%s%s",
-	        ui_color(stderr, UI_CLR_DIM), line, ui_color(stderr, UI_CLR_RESET));
+	fprintf(stderr, "\r\033[K%s", line);
 	fflush(stderr);
 }
 
@@ -408,7 +515,7 @@ void ui_spinner_tick(struct ui_progress *p)
 	if (now - p->last_draw_ms < 80)
 		return;
 	p->last_draw_ms = now;
-	p->tick = (p->tick + 1) % 4;
+	p->tick = (p->tick + 1) % 10;
 	draw_progress_line(p);
 }
 
@@ -701,8 +808,8 @@ const struct rice_command_help COMMANDS[] = {
 		"restore", "rs", CMD_GROUP_DOTFILES,
 		"restore", "Restore missing tracked files",
 		restore_usages, ARR_LEN(restore_usages),
-		"Restores missing tracked dotfiles from HEAD into HOME while\n"
-		"preserving conflicting local files.",
+		"Restores missing tracked dotfiles from HEAD into HOME,\n"
+		"prompting to back up and replace conflicting local files.",
 		NULL, 0, NULL, 0,
 		restore_examples, ARR_LEN(restore_examples)
 	},

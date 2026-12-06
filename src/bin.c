@@ -384,6 +384,137 @@ static int find_single_elf_recursive(const char *dir, char **found_out, int *cou
 	return 0;
 }
 
+static int ends_with(const char *s, const char *suffix)
+{
+	size_t slen = strlen(s), suflen = strlen(suffix);
+	return slen >= suflen && strcmp(s + slen - suflen, suffix) == 0;
+}
+
+static char *plan_extra_dest(const char *local_dir, const char *rel_dir, const char *name,
+                             const char *bin_name, const char *full_path)
+{
+	size_t len = strlen(name);
+	if (len == 0)
+		return NULL;
+
+	/* Manpages: <stem>.<1-8> or <stem>.<1-8>.gz (skip shared libs like .so.1) */
+	char sec = '\0';
+	size_t stem_len = 0;
+	if (len > 5 && strcmp(name + len - 3, ".gz") == 0 &&
+	    name[len - 5] == '.' && name[len - 4] >= '1' && name[len - 4] <= '8') {
+		sec = name[len - 4];
+		stem_len = len - 5;
+	} else if (len > 2 && name[len - 2] == '.' && name[len - 1] >= '1' && name[len - 1] <= '8') {
+		sec = name[len - 1];
+		stem_len = len - 2;
+	}
+	if (sec && stem_len > 0 && strstr(name, ".so.") == NULL && !is_elf_file(full_path, NULL)) {
+		char *sub = malloc(sizeof("share/man/manX/") + len);
+		if (!sub)
+			return NULL;
+		snprintf(sub, sizeof("share/man/manX/") + len, "share/man/man%c/%s", sec, name);
+		char *dst = path_join(local_dir, sub);
+		free(sub);
+		return dst;
+	}
+
+	int in_comp_dir = str_icase_contains(rel_dir, "completion") ||
+	                  str_icase_contains(rel_dir, "autocomplete");
+
+	if (ends_with(name, ".bash") && len > 5) {
+		size_t slen = len - 5;
+		size_t dlen = strlen("share/bash-completion/completions/") + slen + 1;
+		char *dst_rel = malloc(dlen);
+		if (!dst_rel)
+			return NULL;
+		snprintf(dst_rel, dlen, "share/bash-completion/completions/%.*s", (int)slen, name);
+		char *dst = path_join(local_dir, dst_rel);
+		free(dst_rel);
+		return dst;
+	}
+
+	if (ends_with(name, ".fish") && len > 5) {
+		size_t dlen = strlen("share/fish/vendor_completions.d/") + len + 1;
+		char *dst_rel = malloc(dlen);
+		if (!dst_rel)
+			return NULL;
+		snprintf(dst_rel, dlen, "share/fish/vendor_completions.d/%s", name);
+		char *dst = path_join(local_dir, dst_rel);
+		free(dst_rel);
+		return dst;
+	}
+
+	if (name[0] == '_' && len > 1 &&
+	    (in_comp_dir || (bin_name && strcmp(name + 1, bin_name) == 0))) {
+		size_t dlen = strlen("share/zsh/site-functions/") + len + 1;
+		char *dst_rel = malloc(dlen);
+		if (!dst_rel)
+			return NULL;
+		snprintf(dst_rel, dlen, "share/zsh/site-functions/%s", name);
+		char *dst = path_join(local_dir, dst_rel);
+		free(dst_rel);
+		return dst;
+	}
+
+	if (ends_with(name, ".zsh") && len > 4 && in_comp_dir) {
+		size_t slen = len - 4;
+		size_t dlen = strlen("share/zsh/site-functions/_") + slen + 1;
+		char *dst_rel = malloc(dlen);
+		if (!dst_rel)
+			return NULL;
+		snprintf(dst_rel, dlen, "share/zsh/site-functions/_%.*s", (int)slen, name);
+		char *dst = path_join(local_dir, dst_rel);
+		free(dst_rel);
+		return dst;
+	}
+
+	return NULL;
+}
+
+static int collect_flat_extras(const char *dir, const char *rel_dir, const char *local_dir,
+                               const char *bin_name, const char *elf_path,
+                               struct planned_file **plan, size_t *n, size_t *cap)
+{
+	DIR *d = opendir(dir);
+	if (!d)
+		return 0;
+
+	int rc = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+			continue;
+		char *child = path_join(dir, ent->d_name);
+		char *sub_rel = rel_dir[0] ? path_join(rel_dir, ent->d_name) : rice_strdup(ent->d_name);
+		if (!child || !sub_rel) {
+			free(child);
+			free(sub_rel);
+			rc = -1;
+			break;
+		}
+		struct stat st;
+		if (lstat(child, &st) == 0) {
+			if (S_ISDIR(st.st_mode)) {
+				rc = collect_flat_extras(child, sub_rel, local_dir, bin_name,
+				                         elf_path, plan, n, cap);
+			} else if (S_ISREG(st.st_mode) && strcmp(child, elf_path) != 0) {
+				char *dst = plan_extra_dest(local_dir, rel_dir, ent->d_name,
+				                            bin_name, child);
+				if (dst) {
+					rc = add_plan(plan, n, cap, child, dst, 0);
+					free(dst);
+				}
+			}
+		}
+		free(child);
+		free(sub_rel);
+		if (rc != 0)
+			break;
+	}
+	closedir(d);
+	return rc;
+}
+
 /* Strip one enclosing directory if extract_dir contains a single directory and no files. */
 static char *unwrap_single_dir(const char *extract_dir)
 {
@@ -414,7 +545,8 @@ static char *unwrap_single_dir(const char *extract_dir)
 	return rice_strdup(extract_dir);
 }
 
-static int plan_archive_layout(const char *extract_dir, const char *local_dir, const char *bin_name,
+static int plan_archive_layout(const char *extract_dir, const char *local_dir,
+                               char **bin_name_inout, int explicit_name,
                                struct planned_file **plan, size_t *n_plan, size_t *cap_plan)
 {
 	char *root = unwrap_single_dir(extract_dir);
@@ -451,9 +583,22 @@ static int plan_archive_layout(const char *extract_dir, const char *local_dir, c
 		int elf_count = 0;
 		find_single_elf_recursive(root, &elf, &elf_count);
 		if (elf_count == 1 && elf) {
+			if (!explicit_name) {
+				const char *eb = path_basename(elf);
+				if (valid_bin_name(eb)) {
+					char *nb = rice_strdup(eb);
+					if (nb) {
+						free(*bin_name_inout);
+						*bin_name_inout = nb;
+					}
+				}
+			}
 			char *bin_dir = path_join(local_dir, "bin");
-			char *dst = bin_dir ? path_join(bin_dir, bin_name) : NULL;
+			char *dst = bin_dir ? path_join(bin_dir, *bin_name_inout) : NULL;
 			int ok = (dst && add_plan(plan, n_plan, cap_plan, elf, dst, 1) == 0);
+			if (ok && collect_flat_extras(root, "", local_dir, *bin_name_inout, elf,
+			                              plan, n_plan, cap_plan) != 0)
+				ok = 0;
 			free(bin_dir);
 			free(dst);
 			free(elf);
@@ -931,19 +1076,31 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 					repo[rlen - 4] = '\0';
 
 				/* /releases/download/... is a direct asset URL, not a release API lookup */
-				if (owner[0] != '\0' && repo[0] != '\0' &&
-				    (!tail || strncmp(tail, "releases/download/", 18) != 0)) {
-					size_t grlen = strlen(owner) + 1 + strlen(repo) + 1;
-					gh_repo = malloc(grlen);
-					if (gh_repo)
-						snprintf(gh_repo, grlen, "%s/%s", owner, repo);
+				if (owner[0] != '\0' && repo[0] != '\0') {
 					if (!bin_name)
 						bin_name = rice_strdup(repo);
-					if (tail && strncmp(tail, "releases/tag/", 13) == 0 && tail[13] != '\0') {
-						url_tag = rice_strdup(tail + 13);
-						char *q = strpbrk(url_tag, "/?#");
-						if (q)
-							*q = '\0';
+					if (!tail || strncmp(tail, "releases/download/", 18) != 0) {
+						size_t grlen = strlen(owner) + 1 + strlen(repo) + 1;
+						gh_repo = malloc(grlen);
+						if (gh_repo)
+							snprintf(gh_repo, grlen, "%s/%s", owner, repo);
+						if (tail && strncmp(tail, "releases/tag/", 13) == 0 && tail[13] != '\0') {
+							url_tag = rice_strdup(tail + 13);
+							char *q = strpbrk(url_tag, "/?#");
+							if (q)
+								*q = '\0';
+						}
+					} else if (!resolved_tag && tail[18] != '\0') {
+						const char *tstart = tail + 18;
+						const char *tslash = strchr(tstart, '/');
+						if (tslash && tslash > tstart) {
+							size_t tlen = (size_t)(tslash - tstart);
+							resolved_tag = malloc(tlen + 1);
+							if (resolved_tag) {
+								memcpy(resolved_tag, tstart, tlen);
+								resolved_tag[tlen] = '\0';
+							}
+						}
 					}
 				}
 			}
@@ -1074,7 +1231,8 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 		} else {
 			rc = archive_validate_and_extract(local_file, extract_dir);
 			if (rc == RICE_OK)
-				rc = plan_archive_layout(extract_dir, local, bin_name, &plan, &n_plan, &cap_plan);
+				rc = plan_archive_layout(extract_dir, local, &bin_name,
+				                         name_opt != NULL, &plan, &n_plan, &cap_plan);
 		}
 		free(extract_dir);
 	} else {

@@ -336,13 +336,57 @@ static void test_help_and_push_commit(void)
 	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "commit", "-m", "seed", NULL}) == 0);
 	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "push", "-u", "origin", "HEAD", NULL}) == 0);
 
-	/* rice push on modified repo stages, commits with default message, and pushes */
+	/* rice push on modified repo stages, commits with summary message, and pushes */
 	write_text(bashrc, "v2\n");
 	assert(run_process((char *[]){"./rice", "push", NULL}) == RICE_OK);
 	char *rem_log = NULL;
 	assert(run_process_capture((char *[]){"git", "--git-dir", rem, "log", "-1", "--pretty=%s", "--all", NULL}, &rem_log) == 0);
-	assert(rem_log && strcmp(rem_log, "rice: update dotfiles\n") == 0);
+	assert(rem_log && strcmp(rem_log, "rice: update .bashrc\n") == 0);
 	free(rem_log);
+
+	/* rice add single file -> rice: add <file> */
+	char *rec = path_join(home, "rec.sh");
+	write_text(rec, "echo hi\n");
+	assert(run_process((char *[]){"./rice", "add", rec, NULL}) == RICE_OK);
+	assert(run_process((char *[]){"./rice", "push", NULL}) == RICE_OK);
+	assert(run_process_capture((char *[]){"git", "--git-dir", rem, "log", "-1", "--pretty=%s", "--all", NULL}, &rem_log) == 0);
+	assert(rem_log && strcmp(rem_log, "rice: add rec.sh\n") == 0);
+	free(rem_log);
+
+	/* rice add dir -> rice: add <dir> dir */
+	char *theme_dir = path_join(home, "theme");
+	assert(mkdir_p(theme_dir) == 0);
+	char *theme_a = path_join(home, "theme/a.conf");
+	char *theme_b = path_join(home, "theme/b.conf");
+	write_text(theme_a, "a=1\n");
+	write_text(theme_b, "b=2\n");
+	assert(run_process((char *[]){"./rice", "add", theme_dir, NULL}) == RICE_OK);
+	assert(run_process((char *[]){"./rice", "push", NULL}) == RICE_OK);
+	assert(run_process_capture((char *[]){"git", "--git-dir", rem, "log", "-1", "--pretty=%s", "--all", NULL}, &rem_log) == 0);
+	assert(rem_log && strcmp(rem_log, "rice: add theme dir\n") == 0);
+	free(rem_log);
+	free(theme_a);
+	free(theme_b);
+	free(theme_dir);
+
+	/* rice rm -> rice: remove <file> */
+	assert(run_process((char *[]){"./rice", "rm", rec, NULL}) == RICE_OK);
+	assert(run_process((char *[]){"./rice", "push", NULL}) == RICE_OK);
+	assert(run_process_capture((char *[]){"git", "--git-dir", rem, "log", "-1", "--pretty=%s", "--all", NULL}, &rem_log) == 0);
+	assert(rem_log && strcmp(rem_log, "rice: remove rec.sh\n") == 0);
+	free(rem_log);
+	free(rec);
+
+	/* Long filename is truncated */
+	char *long_f = path_join(home, "very_long_dotfile_name_that_exceeds_seventy_two_characters_limit_for_git_subject.conf");
+	write_text(long_f, "x=1\n");
+	assert(run_process((char *[]){"./rice", "add", long_f, NULL}) == RICE_OK);
+	assert(run_process((char *[]){"./rice", "push", NULL}) == RICE_OK);
+	assert(run_process_capture((char *[]){"git", "--git-dir", rem, "log", "-1", "--pretty=%s", "--all", NULL}, &rem_log) == 0);
+	assert(rem_log && strncmp(rem_log, "rice: add very_long_", 20) == 0);
+	assert(strlen(rem_log) == 73 && strcmp(rem_log + 69, "...\n") == 0);
+	free(rem_log);
+	free(long_f);
 
 	/* rice push on clean repo with existing unpushed commit pushes normally */
 	write_text(bashrc, "v3\n");
@@ -359,7 +403,7 @@ static void test_help_and_push_commit(void)
 	assert(run_process((char *[]){"./rice", "push", NULL}) != RICE_OK);
 	char *loc_log = NULL;
 	assert(run_process_capture((char *[]){"git", "--git-dir", rice_dir, "log", "-1", "--pretty=%s", NULL}, &loc_log) == 0);
-	assert(loc_log && strcmp(loc_log, "rice: update dotfiles\n") == 0);
+	assert(loc_log && strcmp(loc_log, "rice: update .bashrc\n") == 0);
 	free(loc_log);
 
 	free(bashrc);

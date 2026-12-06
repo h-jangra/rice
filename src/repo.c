@@ -1428,6 +1428,123 @@ out:
 
 static int has_staged_changes(const char *repo, const char *home, int *out_staged);
 
+#define PUSH_MSG_MAX 72
+
+static size_t common_dir_len(const struct str_vec *v)
+{
+	const char *slash = strrchr(v->items[0], '/');
+	if (!slash)
+		return 0;
+	size_t len = (size_t)(slash - v->items[0]);
+	for (size_t i = 1; i < v->n && len > 0; i++) {
+		while (len > 0) {
+			if (strncmp(v->items[i], v->items[0], len) == 0 &&
+			    v->items[i][len] == '/')
+				break;
+			while (len > 0 && v->items[0][len - 1] != '/')
+				len--;
+			if (len > 0)
+				len--;
+		}
+	}
+	return len;
+}
+
+static void append_commit_group(FILE *mem, int *first, const char *verb,
+                                const struct str_vec *v)
+{
+	if (v->n == 0)
+		return;
+	if (!*first)
+		fputs(", ", mem);
+	*first = 0;
+
+	if (v->n == 1) {
+		fprintf(mem, "%s %s", verb, v->items[0]);
+		return;
+	}
+	size_t dir_len = common_dir_len(v);
+	if (dir_len > 0) {
+		fprintf(mem, "%s %.*s dir", verb, (int)dir_len, v->items[0]);
+		return;
+	}
+	fprintf(mem, "%s %s", verb, v->items[0]);
+	for (size_t i = 1; i < v->n; i++)
+		fprintf(mem, ", %s", v->items[i]);
+}
+
+static char *build_push_commit_msg(const char *repo, const char *home)
+{
+	char *st_args[] = {
+		"-c", "core.quotePath=false", "-c", "status.relativePaths=false",
+		"status", "--porcelain=v2", "--untracked-files=no"
+	};
+	char *out = NULL;
+	if (run_git_argv(repo, home, 1, &out, 7, st_args) != 0 || !out) {
+		free(out);
+		return rice_strdup("rice: update dotfiles");
+	}
+
+	struct str_vec added = {0}, modified = {0}, deleted = {0}, renamed = {0};
+	char *saveptr = NULL;
+	for (char *line = strtok_r(out, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr)) {
+		if (line[0] == '1' && line[1] == ' ' && strlen(line) >= 5 && line[2] != '.') {
+			char x = line[2];
+			char *path = skip_ws_tokens(line, 8);
+			if (!path)
+				continue;
+			if (x == 'A')
+				str_vec_push(&added, path);
+			else if (x == 'D')
+				str_vec_push(&deleted, path);
+			else if (x == 'M' || x == 'T')
+				str_vec_push(&modified, path);
+		} else if (line[0] == '2' && line[1] == ' ' && strlen(line) >= 5 && line[2] != '.') {
+			char *path = skip_ws_tokens(line, 9);
+			if (!path)
+				continue;
+			char *tab = strchr(path, '\t');
+			if (tab)
+				*tab = '\0';
+			str_vec_push(&renamed, path);
+		} else if (line[0] == 'u' && line[1] == ' ') {
+			char *path = skip_ws_tokens(line, 10);
+			if (path)
+				str_vec_push(&modified, path);
+		}
+	}
+
+	char *msg = NULL;
+	size_t msglen = 0;
+	int first = 1;
+	if (added.n + modified.n + deleted.n + renamed.n > 0) {
+		FILE *mem = open_memstream(&msg, &msglen);
+		if (mem) {
+			fputs("rice: ", mem);
+			append_commit_group(mem, &first, "add", &added);
+			append_commit_group(mem, &first, "update", &modified);
+			append_commit_group(mem, &first, "remove", &deleted);
+			append_commit_group(mem, &first, "rename", &renamed);
+			fclose(mem);
+		}
+	}
+
+	free(added.items);
+	free(modified.items);
+	free(deleted.items);
+	free(renamed.items);
+	free(out);
+
+	if (!msg || first) {
+		free(msg);
+		return rice_strdup("rice: update dotfiles");
+	}
+	if (strlen(msg) > PUSH_MSG_MAX)
+		strcpy(msg + PUSH_MSG_MAX - 3, "...");
+	return msg;
+}
+
 int cmd_push(int argc, char **argv)
 {
 	(void)argv;
@@ -1452,8 +1569,16 @@ int cmd_push(int argc, char **argv)
 		goto out;
 	}
 	if (staged) {
-		char *ci[] = {"commit", "-m", "rice: update dotfiles"};
-		if (run_git_quiet(repo, home, NULL, "commit failed", 3, ci) != 0) {
+		char *msg = build_push_commit_msg(repo, home);
+		if (!msg) {
+			ui_err("out of memory");
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		char *ci[] = {"commit", "-m", msg};
+		int ci_rc = run_git_quiet(repo, home, NULL, "commit failed", 3, ci);
+		free(msg);
+		if (ci_rc != 0) {
 			rc = RICE_ERR_GENERAL;
 			goto out;
 		}
@@ -1953,7 +2078,7 @@ static const char *find_head_oid(const struct head_oid_entry *entries, size_t n,
 }
 
 static int restore_file_list(const char *home, const char *repo,
-                             char **files, size_t n_files)
+                             char **files, size_t n_files, int prompt_overwrite)
 {
 	if (n_files == 0)
 		return RICE_OK;
@@ -2129,6 +2254,38 @@ static int restore_file_list(const char *home, const char *repo,
 		free(hash_out);
 	}
 
+	if (n_conflicts > 0) {
+		ui_warn("conflicting files in HOME (preserved):");
+		for (size_t i = 0; i < n_conflicts; i++)
+			fprintf(stderr, "  %s\n", conflicts[i]);
+		if (prompt_overwrite && ui_confirm("Overwrite and back up existing files (.bak)?")) {
+			for (size_t i = 0; i < n_conflicts; i++) {
+				char *src = path_join(home, conflicts[i]);
+				size_t blen = src ? strlen(src) + 5 : 0;
+				char *bak = blen ? malloc(blen) : NULL;
+				if (!src || !bak) {
+					free(src);
+					free(bak);
+					rc = RICE_ERR_GENERAL;
+					goto cleanup;
+				}
+				snprintf(bak, blen, "%s.bak", src);
+				if (rename(src, bak) != 0) {
+					ui_err("failed to back up '%s': %s", conflicts[i], strerror(errno));
+					free(src);
+					free(bak);
+					rc = RICE_ERR_FS;
+					goto cleanup;
+				}
+				free(src);
+				free(bak);
+				missing[n_missing++] = conflicts[i];
+			}
+		} else {
+			rc = RICE_ERR_GENERAL;
+		}
+	}
+
 	if (n_missing > 0) {
 		/* Restore only verified-missing files without -f */
 		char **co_args = calloc(3 + n_missing, sizeof(*co_args));
@@ -2178,13 +2335,6 @@ static int restore_file_list(const char *home, const char *repo,
 			goto cleanup;
 	}
 
-	if (n_conflicts > 0) {
-		ui_warn("conflicting files in HOME (preserved):");
-		for (size_t i = 0; i < n_conflicts; i++)
-			fprintf(stderr, "  %s\n", conflicts[i]);
-		rc = RICE_ERR_GENERAL;
-	}
-
 cleanup:
 	for (size_t i = 0; i < n_existing; i++)
 		free(existing[i].norm);
@@ -2226,7 +2376,7 @@ int cmd_restore(int argc, char **argv)
 		goto out;
 	}
 
-	rc = restore_file_list(home, repo, files, n_files);
+	rc = restore_file_list(home, repo, files, n_files, 0);
 	if (rc == RICE_OK)
 		ui_ok("Restored dotfiles");
 
@@ -2362,7 +2512,7 @@ int repo_install_package(const char *name)
 		goto free_matches;
 	}
 
-	rc = restore_file_list(home, repo, files, n_files);
+	rc = restore_file_list(home, repo, files, n_files, 1);
 	if (rc == RICE_OK)
 		ui_ok("Installed %zu file(s) from repository (%s)", n_files, selected);
 

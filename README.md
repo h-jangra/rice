@@ -34,9 +34,7 @@ Installs to `~/.local` by default.
 
 Requirements: Clang, Make, Git.
 ```sh
-git clone https://github.com/h-jangra/rice.git
-cd rice
-make
+git clone https://github.com/h-jangra/rice.git && cd rice
 make install
 ```
 

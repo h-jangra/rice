@@ -1003,17 +1003,21 @@ int main(void)
 	free(miss_out);
 	free(pkg_rice);
 
-	/* 2. File match with conflict: .zshrc is preserved; removing it allows restore */
+	/* 2. File match with conflict: declining preserves .zshrc; confirming backs up to .bak and overwrites */
 	char *h_zsh = path_join(pkg_home, ".zshrc");
 	write_text(h_zsh, "local-zshrc\n");
-	char *zsh_inst[] = {"./rice", "i", ".zshrc", NULL};
-	assert(run_process(zsh_inst) != RICE_OK);
+	char *zsh_no[] = {"sh", "-c", "printf 'n\\n' | ./rice i .zshrc", NULL};
+	assert(run_process(zsh_no) != RICE_OK);
 	read_text(h_zsh, buf, sizeof(buf));
 	assert(strcmp(buf, "local-zshrc\n") == 0);
-	assert(unlink(h_zsh) == 0);
-	assert(run_process(zsh_inst) == RICE_OK);
+	char *zsh_yes[] = {"sh", "-c", "printf 'y\\n' | ./rice i .zshrc", NULL};
+	assert(run_process(zsh_yes) == RICE_OK);
 	read_text(h_zsh, buf, sizeof(buf));
 	assert(strcmp(buf, "export EDITOR=vi\n") == 0);
+	char *h_zsh_bak = path_join(pkg_home, ".zshrc.bak");
+	read_text(h_zsh_bak, buf, sizeof(buf));
+	assert(strcmp(buf, "local-zshrc\n") == 0);
+	free(h_zsh_bak);
 
 	/* 3. Multiple matches: ambiguous, list matching filenames, install nothing, no interactive selection */
 	char *multi_argv[] = {"./rice", "i", "theme.conf", NULL};

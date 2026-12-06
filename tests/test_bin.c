@@ -394,6 +394,56 @@ int main(void)
 		free(u1_dir);
 	}
 
+	/* Flat release archive with top-level ELF, manpage, and completions */
+	{
+		char *fl_stage = path_join(fake_home, "flat_stage");
+		char *fl_pkg = path_join(fl_stage, "fltool-v1.0.0-x86_64-linux");
+		char *fl_man = path_join(fl_pkg, "man");
+		char *fl_comp = path_join(fl_pkg, "completions");
+		assert(mkdir_p(fl_man) == 0 && mkdir_p(fl_comp) == 0);
+
+		char *fl_exe = path_join(fl_pkg, "fltool");
+		char *fl_m1 = path_join(fl_man, "fltool.1");
+		char *fl_cb = path_join(fl_comp, "fltool.bash");
+		char *fl_cz = path_join(fl_comp, "_fltool");
+		char *fl_cf = path_join(fl_comp, "fltool.fish");
+		assert(copy_file("./rice", fl_exe) == 0);
+		write_text(fl_m1, ".TH FLTOOL 1\n");
+		write_text(fl_cb, "# bash\n");
+		write_text(fl_cz, "# zsh\n");
+		write_text(fl_cf, "# fish\n");
+
+		char *fl_tgz = path_join(fake_home, "fltool-x86_64-linux.tar.gz");
+		assert(run_process((char *[]){"tar", "-czf", fl_tgz, "-C", fl_stage,
+		                              "fltool-v1.0.0-x86_64-linux", NULL}) == 0);
+
+		char fcmd[1024];
+		snprintf(fcmd, sizeof(fcmd), "printf 'y\\n' | ./rice bin '%s'", fl_tgz);
+		assert(run_process((char *[]){"sh", "-c", fcmd, NULL}) == RICE_OK);
+
+		char *i_exe = path_join(fake_home, ".local/bin/fltool");
+		char *i_m1 = path_join(fake_home, ".local/share/man/man1/fltool.1");
+		char *i_cb = path_join(fake_home, ".local/share/bash-completion/completions/fltool");
+		char *i_cz = path_join(fake_home, ".local/share/zsh/site-functions/_fltool");
+		char *i_cf = path_join(fake_home, ".local/share/fish/vendor_completions.d/fltool.fish");
+		assert(file_exists(i_exe) == 1);
+		assert(file_exists(i_m1) == 1);
+		assert(file_exists(i_cb) == 1);
+		assert(file_exists(i_cz) == 1);
+		assert(file_exists(i_cf) == 1);
+
+		assert(run_process((char *[]){"./rice", "bin", "remove", "fltool", NULL}) == RICE_OK);
+		assert(file_exists(i_exe) == 0);
+		assert(file_exists(i_m1) == 0);
+		assert(file_exists(i_cb) == 0);
+		assert(file_exists(i_cz) == 0);
+		assert(file_exists(i_cf) == 0);
+
+		free(i_cf); free(i_cz); free(i_cb); free(i_m1); free(i_exe);
+		free(fl_tgz); free(fl_cf); free(fl_cz); free(fl_cb); free(fl_m1); free(fl_exe);
+		free(fl_comp); free(fl_man); free(fl_pkg); free(fl_stage);
+	}
+
 	free(api_log);
 	free(mock_curl);
 	free(mock_bin);

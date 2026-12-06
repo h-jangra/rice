@@ -1287,6 +1287,138 @@ static void test_install_batch_eof_mode(void)
 	rm_rf(root);
 }
 
+static int count_substr(const char *haystack, const char *needle)
+{
+	if (!haystack || !needle || needle[0] == '\0')
+		return 0;
+	int n = 0;
+	size_t nlen = strlen(needle);
+	for (const char *p = haystack; (p = strstr(p, needle)) != NULL; p += nlen)
+		n++;
+	return n;
+}
+
+static void test_install_dir_overwrite(void)
+{
+	char tmpl[] = "/tmp/rice-dir-overwrite-XXXXXX";
+	char *root = mkdtemp(tmpl);
+	assert(root != NULL);
+
+	char *src_chrome = path_join(root, "src/chrome");
+	char *src_sub = path_join(src_chrome, "sub");
+	char *dst_chrome = path_join(root, "dst/chrome");
+	char *dst_sub = path_join(dst_chrome, "sub");
+	assert(mkdir_p(src_sub) == 0 && mkdir_p(dst_sub) == 0);
+
+	char *s1 = path_join(src_chrome, "userChrome.css");
+	char *s2 = path_join(src_sub, "extra.css");
+	char *s3 = path_join(src_chrome, "newfile.css");
+	write_text(s1, "new-user\n");
+	write_text(s2, "new-extra\n");
+	write_text(s3, "brand-new\n");
+
+	char *d1 = path_join(dst_chrome, "userChrome.css");
+	char *d2 = path_join(dst_sub, "extra.css");
+	char *d3 = path_join(dst_chrome, "newfile.css");
+	char *d_keep = path_join(dst_chrome, "keep.css");
+	write_text(d1, "old-user\n");
+	write_text(d2, "old-extra\n");
+	write_text(d_keep, "keep-me\n");
+
+	char *rice_bin = path_normalize("./rice");
+	assert(rice_bin != NULL);
+
+	char expected_prompt[1024];
+	snprintf(expected_prompt, sizeof(expected_prompt), "Overwrite '%s/'? [y/N]", dst_chrome);
+
+	/* 1. Declining directory overwrite prompts once and skips entire directory */
+	char cmd[2048];
+	snprintf(cmd, sizeof(cmd), "printf 'n\\n' | '%s' i '%s' '%s'",
+	         rice_bin, src_chrome, dst_chrome);
+	char *out = NULL, *err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_ERR_CANCEL);
+	assert(err && count_substr(err, "Overwrite ") == 1);
+	assert(strstr(err, expected_prompt) != NULL);
+	free(out);
+	free(err);
+
+	char buf[64];
+	read_text(d1, buf, sizeof(buf));
+	assert(strcmp(buf, "old-user\n") == 0);
+	read_text(d2, buf, sizeof(buf));
+	assert(strcmp(buf, "old-extra\n") == 0);
+	read_text(d_keep, buf, sizeof(buf));
+	assert(strcmp(buf, "keep-me\n") == 0);
+	assert(file_exists(d3) == 0);
+
+	/* 2. Confirming directory overwrite prompts once and overwrites recursively */
+	snprintf(cmd, sizeof(cmd), "printf 'y\\n' | '%s' i '%s' '%s'",
+	         rice_bin, src_chrome, dst_chrome);
+	out = NULL;
+	err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_OK);
+	assert(err && count_substr(err, "Overwrite ") == 1);
+	assert(strstr(err, expected_prompt) != NULL);
+	free(out);
+	free(err);
+
+	read_text(d1, buf, sizeof(buf));
+	assert(strcmp(buf, "new-user\n") == 0);
+	read_text(d2, buf, sizeof(buf));
+	assert(strcmp(buf, "new-extra\n") == 0);
+	read_text(d3, buf, sizeof(buf));
+	assert(strcmp(buf, "brand-new\n") == 0);
+	read_text(d_keep, buf, sizeof(buf));
+	assert(strcmp(buf, "keep-me\n") == 0);
+
+	/* 3. Existing directory with no conflicts installs without prompting */
+	char *dst_noconf = path_join(root, "dst_noconf");
+	assert(mkdir_p(dst_noconf) == 0);
+	char *nc_keep = path_join(dst_noconf, "unrelated.txt");
+	write_text(nc_keep, "stay\n");
+	out = NULL;
+	err = NULL;
+	assert(run_process_io((char *[]){rice_bin, "i", src_chrome, dst_noconf, NULL}, &out, &err) == RICE_OK);
+	assert(!err || count_substr(err, "Overwrite ") == 0);
+	free(out);
+	free(err);
+	read_text(nc_keep, buf, sizeof(buf));
+	assert(strcmp(buf, "stay\n") == 0);
+	char *nc_d1 = path_join(dst_noconf, "userChrome.css");
+	read_text(nc_d1, buf, sizeof(buf));
+	assert(strcmp(buf, "new-user\n") == 0);
+
+	/* 4. Per-file overwrite prompt still has no trailing slash */
+	snprintf(cmd, sizeof(cmd), "printf 'n\\n' | '%s' i '%s' '%s'",
+	         rice_bin, s1, nc_d1);
+	out = NULL;
+	err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_ERR_CANCEL);
+	char expected_file_prompt[1024];
+	snprintf(expected_file_prompt, sizeof(expected_file_prompt), "Overwrite '%s'? [y/N]", nc_d1);
+	assert(err && count_substr(err, "Overwrite ") == 1);
+	assert(strstr(err, expected_file_prompt) != NULL);
+	free(out);
+	free(err);
+
+	free(nc_d1);
+	free(nc_keep);
+	free(dst_noconf);
+	free(rice_bin);
+	free(d_keep);
+	free(d3);
+	free(d2);
+	free(d1);
+	free(s3);
+	free(s2);
+	free(s1);
+	free(dst_sub);
+	free(dst_chrome);
+	free(src_sub);
+	free(src_chrome);
+	rm_rf(root);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/rice-p5-XXXXXX";
@@ -1638,6 +1770,7 @@ int main(void)
 	test_tar_archive_default_dest_and_edit_rollback();
 	test_install_privileged_destinations();
 	test_install_batch_eof_mode();
+	test_install_dir_overwrite();
 	printf("test_install: all tests passed\n");
 	return 0;
 }

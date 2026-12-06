@@ -540,9 +540,11 @@ static void tx_commit(struct tx_log *tx) {
   memset(tx, 0, sizeof(*tx));
 }
 
-static int confirm_overwrite(const char *dst, int batch_stdin) {
+static int confirm_overwrite(const char *dst, int is_dir, int batch_stdin) {
   char prompt[512];
-  snprintf(prompt, sizeof(prompt), "Overwrite '%s'?", dst);
+  size_t len = dst ? strlen(dst) : 0;
+  const char *slash = (is_dir && len > 0 && dst[len - 1] != '/') ? "/" : "";
+  snprintf(prompt, sizeof(prompt), "Overwrite '%s%s'?", dst, slash);
   if (batch_stdin) {
     int ans = ui_confirm_tty(prompt);
     if (ans < 0)
@@ -570,7 +572,7 @@ static int install_single_file(const char *src_file, const char *dst_arg,
     return RICE_ERR_GENERAL;
 
   if (file_exists(final_dst)) {
-    int crc = confirm_overwrite(final_dst, batch_stdin);
+    int crc = confirm_overwrite(final_dst, 0, batch_stdin);
     if (crc != RICE_OK) {
       free(final_dst);
       return crc;
@@ -594,8 +596,55 @@ static int install_single_file(const char *src_file, const char *dst_arg,
   return rc;
 }
 
+static int dir_has_conflict(const char *src_dir, const char *dst_dir) {
+  struct stat dst_st;
+  if (lstat(dst_dir, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode))
+    return 0;
+
+  DIR *d = opendir(src_dir);
+  if (!d)
+    return 0;
+
+  int conflict = 0;
+  struct dirent *ent;
+  while (!conflict && (ent = readdir(d)) != NULL) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0 ||
+        strcmp(ent->d_name, ".git") == 0)
+      continue;
+
+    char *src_child = path_join(src_dir, ent->d_name);
+    char *dst_child = path_join(dst_dir, ent->d_name);
+    if (!src_child || !dst_child) {
+      free(src_child);
+      free(dst_child);
+      break;
+    }
+
+    struct stat st;
+    if (lstat(src_child, &st) == 0 && !S_ISLNK(st.st_mode)) {
+      if (S_ISDIR(st.st_mode)) {
+        struct stat child_dst_st;
+        if (lstat(dst_child, &child_dst_st) == 0) {
+          if (S_ISDIR(child_dst_st.st_mode))
+            conflict = dir_has_conflict(src_child, dst_child);
+          else
+            conflict = 1;
+        }
+      } else if (S_ISREG(st.st_mode)) {
+        if (file_exists(dst_child))
+          conflict = 1;
+      }
+    }
+
+    free(src_child);
+    free(dst_child);
+  }
+
+  closedir(d);
+  return conflict;
+}
+
 static int install_dir_recursive(const char *src_dir, const char *dst_dir,
-                                 int ask_overwrite, int batch_stdin,
                                  struct priv_ctx *pctx, struct tx_log *tx,
                                  size_t *count) {
   DIR *d = opendir(src_dir);
@@ -630,19 +679,14 @@ static int install_dir_recursive(const char *src_dir, const char *dst_dir,
     } else if (S_ISLNK(st.st_mode)) {
       ui_warn("skipping symlink '%s'", src_child);
     } else if (S_ISDIR(st.st_mode)) {
-      rc = install_dir_recursive(src_child, dst_child, ask_overwrite,
-                                 batch_stdin, pctx, tx, count);
+      rc = install_dir_recursive(src_child, dst_child, pctx, tx, count);
     } else if (S_ISREG(st.st_mode)) {
-      if (ask_overwrite && file_exists(dst_child))
-        rc = confirm_overwrite(dst_child, batch_stdin);
+      int file_priv = 0;
+      rc = ensure_priv_auth(pctx, dst_child, &file_priv);
       if (rc == RICE_OK) {
-        int file_priv = 0;
-        rc = ensure_priv_auth(pctx, dst_child, &file_priv);
-        if (rc == RICE_OK) {
-          rc = tx_backup_and_copy(tx, src_child, dst_child, file_priv);
-          if (rc == RICE_OK)
-            (*count)++;
-        }
+        rc = tx_backup_and_copy(tx, src_child, dst_child, file_priv);
+        if (rc == RICE_OK)
+          (*count)++;
       }
     }
 
@@ -727,10 +771,18 @@ static int install_dir_summary(const char *src_dir,
   if (!dst)
     return RICE_ERR_FS;
 
+  if (dir_has_conflict(src_dir, dst)) {
+    int crc = confirm_overwrite(dst, 1, batch_stdin);
+    if (crc != RICE_OK) {
+      free(dst);
+      return crc;
+    }
+  }
+
   struct priv_ctx pctx = {0};
   struct tx_log tx = {0};
   size_t count = 0;
-  int rc = install_dir_recursive(src_dir, dst, 1, batch_stdin, &pctx, &tx, &count);
+  int rc = install_dir_recursive(src_dir, dst, &pctx, &tx, &count);
   if (rc == RICE_OK) {
     tx_commit(&tx);
     ui_ok("Installed %zu file(s) to %s", count, dst);
@@ -817,7 +869,7 @@ static int install_git_repo(const char *clone_dir,
   int rc = sanitize_clone(clone_dir, root_norm, clone_dir);
   free(root_norm);
   if (rc == RICE_OK && file_exists(dst))
-    rc = confirm_overwrite(dst, batch_stdin);
+    rc = confirm_overwrite(dst, 1, batch_stdin);
 
   struct priv_ctx pctx = {0};
   int priv = 0;

@@ -706,22 +706,76 @@ int rm_rf(const char *path)
 	return rc;
 }
 
-static int parse_curl_pct(const char *s, size_t len)
+static int parse_curl_size(const char *tok, long long *out)
 {
-	/* Match trailing percentage like " 42.3%" in curl --progress-bar output */
-	for (size_t i = len; i > 0; i--) {
-		if (s[i - 1] != '%')
-			continue;
-		size_t j = i - 1;
-		while (j > 0 && (isdigit((unsigned char)s[j - 1]) || s[j - 1] == '.'))
-			j--;
-		if (j < i - 1) {
-			int pct = atoi(s + j);
-			if (pct >= 0 && pct <= 100)
-				return pct;
+	if (!tok || !isdigit((unsigned char)tok[0]))
+		return -1;
+	char *end = NULL;
+	double val = strtod(tok, &end);
+	if (end == tok || val < 0.0)
+		return -1;
+
+	double mult = 1.0;
+	if (*end != '\0') {
+		if (end[1] != '\0')
+			return -1;
+		switch (*end) {
+		case 'k':
+		case 'K':
+			mult = 1024.0;
+			break;
+		case 'm':
+		case 'M':
+			mult = 1024.0 * 1024.0;
+			break;
+		case 'g':
+		case 'G':
+			mult = 1024.0 * 1024.0 * 1024.0;
+			break;
+		case 't':
+		case 'T':
+			mult = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+			break;
+		default:
+			return -1;
 		}
 	}
-	return -1;
+	*out = (long long)(val * mult + 0.5);
+	return 0;
+}
+
+static int parse_curl_progress_line(const char *line, long long *done_out,
+                                    long long *total_out)
+{
+	char copy[512];
+	snprintf(copy, sizeof(copy), "%s", line);
+
+	const char *toks[12];
+	int n = 0;
+	char *save = NULL;
+	for (char *t = strtok_r(copy, " \t", &save); t && n < 12;
+	     t = strtok_r(NULL, " \t", &save)) {
+		toks[n++] = t;
+	}
+	if (n < 10)
+		return -1;
+
+	if (!isdigit((unsigned char)toks[0][0]) || !isdigit((unsigned char)toks[2][0]))
+		return -1;
+
+	long long total = 0, done = 0;
+	if (parse_curl_size(toks[1], &total) != 0 || parse_curl_size(toks[3], &done) != 0)
+		return -1;
+
+	*total_out = total;
+	*done_out = done;
+	return 0;
+}
+
+static int is_curl_header_line(const char *line)
+{
+	return strstr(line, "% Total") != NULL ||
+	       (strstr(line, "Dload") != NULL && strstr(line, "Upload") != NULL);
 }
 
 int download_file(const char *url, const char *dst)
@@ -752,7 +806,7 @@ int download_file(const char *url, const char *dst)
 		if (dup2(err_fd[1], STDERR_FILENO) < 0)
 			_exit(126);
 		close(err_fd[1]);
-		char *argv[] = {"curl", "-fSL", "--progress-bar", "-o", (char *)dst, "--", (char *)url, NULL};
+		char *argv[] = {"curl", "-fSL", "-o", (char *)dst, "--", (char *)url, NULL};
 		execvp("curl", argv);
 		_exit(errno == ENOENT ? 127 : 126);
 	}
@@ -797,10 +851,10 @@ int download_file(const char *url, const char *dst)
 			if (c == '\r' || c == '\n') {
 				line[llen] = '\0';
 				if (llen > 0) {
-					int pct = parse_curl_pct(line, llen);
-					if (pct >= 0) {
-						ui_progress_pct(&prog, pct);
-					} else if (c == '\n' && diag && line[0] != '#' && line[0] != 'O' && line[0] != '=') {
+					long long done = 0, total = 0;
+					if (parse_curl_progress_line(line, &done, &total) == 0) {
+						ui_progress_bytes(&prog, done, total);
+					} else if (c == '\n' && diag && !is_curl_header_line(line)) {
 						append_buf(&diag, &dlen, &dcap, line, llen);
 						append_buf(&diag, &dlen, &dcap, "\n", 1);
 					}
@@ -812,9 +866,12 @@ int download_file(const char *url, const char *dst)
 		}
 	}
 
-	if (llen > 0 && diag) {
+	if (llen > 0) {
 		line[llen] = '\0';
-		if (parse_curl_pct(line, llen) < 0 && line[0] != '#') {
+		long long done = 0, total = 0;
+		if (parse_curl_progress_line(line, &done, &total) == 0) {
+			ui_progress_bytes(&prog, done, total);
+		} else if (diag && !is_curl_header_line(line)) {
 			append_buf(&diag, &dlen, &dcap, line, llen);
 			append_buf(&diag, &dlen, &dcap, "\n", 1);
 		}
@@ -927,33 +984,50 @@ static int symlink_stays_within_root(const char *entry_norm, const char *target)
 	return 1;
 }
 
-static int push_entry(char ***seen, size_t *n, size_t *cap, char *entry)
+struct archive_entry {
+	char *path;
+	int is_reg;
+};
+
+static int push_entry(struct archive_entry **seen, size_t *n, size_t *cap,
+                      char *path, int is_reg)
 {
 	if (*n == *cap) {
 		*cap = (*cap == 0) ? 32 : (*cap * 2);
-		char **grown = realloc(*seen, *cap * sizeof(**seen));
+		struct archive_entry *grown = realloc(*seen, *cap * sizeof(**seen));
 		if (!grown)
 			return -1;
 		*seen = grown;
 	}
-	(*seen)[(*n)++] = entry;
+	(*seen)[*n].path = path;
+	(*seen)[*n].is_reg = is_reg;
+	(*n)++;
 	return 0;
 }
 
-static int cmp_str_ptr(const void *a, const void *b)
+static int cmp_archive_entry(const void *a, const void *b)
 {
-	const char *sa = *(const char *const *)a;
-	const char *sb = *(const char *const *)b;
-	return strcmp(sa, sb);
+	const struct archive_entry *ea = (const struct archive_entry *)a;
+	const struct archive_entry *eb = (const struct archive_entry *)b;
+	return strcmp(ea->path, eb->path);
 }
 
-static int has_duplicate_entries(char **seen, size_t n)
+static const char *find_duplicate_entry(struct archive_entry *seen, size_t n)
 {
 	if (n < 2)
-		return 0;
-	qsort(seen, n, sizeof(*seen), cmp_str_ptr);
+		return NULL;
+	qsort(seen, n, sizeof(*seen), cmp_archive_entry);
 	for (size_t i = 0; i + 1 < n; i++) {
-		if (strcmp(seen[i], seen[i + 1]) == 0)
+		if (strcmp(seen[i].path, seen[i + 1].path) == 0)
+			return seen[i].path;
+	}
+	return NULL;
+}
+
+static int has_regular_target(const struct archive_entry *seen, size_t n, const char *target_norm)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (seen[i].is_reg && strcmp(seen[i].path, target_norm) == 0)
 			return 1;
 	}
 	return 0;
@@ -973,7 +1047,8 @@ static char *skip_ws_cols(char *line, int n_cols)
 	return p;
 }
 
-static int record_archive_entry(const char *raw_path, char ***seen, size_t *n_seen, size_t *cap_seen)
+static int record_archive_entry(const char *raw_path, int is_reg,
+                                struct archive_entry **seen, size_t *n_seen, size_t *cap_seen)
 {
 	char *clean = NULL;
 	if (validate_entry_relpath(raw_path, &clean) != 0)
@@ -982,20 +1057,24 @@ static int record_archive_entry(const char *raw_path, char ***seen, size_t *n_se
 		free(clean);
 		return 0;
 	}
-	if (push_entry(seen, n_seen, cap_seen, clean) != 0) {
+	if (push_entry(seen, n_seen, cap_seen, clean, is_reg) != 0) {
 		free(clean);
 		return -1;
 	}
 	return 0;
 }
 
-static int validate_archive_listing(const char *listing, int is_zip)
+static int validate_archive_listing(const char *listing, int is_zip,
+                                    char *err_buf, size_t err_cap)
 {
+	if (err_buf && err_cap > 0)
+		err_buf[0] = '\0';
+
 	char *copy = rice_strdup(listing);
 	if (!copy)
 		return -1;
 
-	char **seen = NULL;
+	struct archive_entry *seen = NULL;
 	size_t n_seen = 0, cap_seen = 0;
 	int ok = 0;
 
@@ -1009,20 +1088,23 @@ static int validate_archive_listing(const char *listing, int is_zip)
 			/* Skip header/footer lines from unzip -Z */
 			if (type != '-' && type != '?' && type != 'd' && type != 'l')
 				continue;
-			if (type == 'l') {
-				ok = -1;
-				break;
-			}
-		} else {
-			/* Reject hard links ('h') and special files ('c', 'b', 'p', 's', 'D') */
-			if (type != '-' && type != 'd' && type != 'l') {
-				ok = -1;
-				break;
-			}
 		}
 
 		char *p = skip_ws_cols(line, is_zip ? 8 : 5);
 		if (!p) {
+			snprintf(err_buf, err_cap, "malformed listing line '%s'", line);
+			ok = -1;
+			break;
+		}
+
+		if (is_zip) {
+			if (type == 'l') {
+				snprintf(err_buf, err_cap, "unsupported zip symlink '%s'", p);
+				ok = -1;
+				break;
+			}
+		} else if (type != '-' && type != 'd' && type != 'l' && type != 'h') {
+			snprintf(err_buf, err_cap, "unsupported entry type '%c' for '%s'", type, p);
 			ok = -1;
 			break;
 		}
@@ -1031,6 +1113,7 @@ static int validate_archive_listing(const char *listing, int is_zip)
 			char *arrow = strstr(p, " -> ");
 			/* Reject missing separator or ambiguous multiple " -> " separators */
 			if (!arrow || strstr(arrow + 4, " -> ") != NULL) {
+				snprintf(err_buf, err_cap, "malformed symlink entry '%s'", p);
 				ok = -1;
 				break;
 			}
@@ -1038,29 +1121,61 @@ static int validate_archive_listing(const char *listing, int is_zip)
 			const char *target = arrow + 4;
 			char *clean = NULL;
 			if (validate_entry_relpath(p, &clean) != 0) {
+				snprintf(err_buf, err_cap, "unsafe symlink path '%s'", p);
 				ok = -1;
 				break;
 			}
 			int safe = symlink_stays_within_root(clean, target);
 			free(clean);
 			if (!safe) {
+				snprintf(err_buf, err_cap, "unsafe symlink target '%s' -> '%s'", p, target);
 				ok = -1;
 				break;
 			}
-			/* Re-record below via record_archive_entry (or push directly) */
+		} else if (!is_zip && type == 'h') {
+			char *sep = strstr(p, " link to ");
+			if (!sep || strstr(sep + 9, " link to ") != NULL) {
+				snprintf(err_buf, err_cap, "malformed hardlink entry '%s'", p);
+				ok = -1;
+				break;
+			}
+			*sep = '\0';
+			const char *target = sep + 9;
+			char *target_norm = NULL;
+			if (validate_entry_relpath(target, &target_norm) != 0) {
+				snprintf(err_buf, err_cap, "unsafe hardlink target '%s' -> '%s'", p, target);
+				ok = -1;
+				break;
+			}
+			int safe = has_regular_target(seen, n_seen, target_norm);
+			free(target_norm);
+			if (!safe) {
+				snprintf(err_buf, err_cap,
+				         "unsafe hardlink '%s' -> '%s' (target not a regular file in archive)",
+				         p, target);
+				ok = -1;
+				break;
+			}
 		}
 
-		if (record_archive_entry(p, &seen, &n_seen, &cap_seen) != 0) {
+		int is_reg = (type == '-' || type == 'h' || (is_zip && type == '?'));
+		if (record_archive_entry(p, is_reg, &seen, &n_seen, &cap_seen) != 0) {
+			snprintf(err_buf, err_cap, "unsafe path '%s'", p);
 			ok = -1;
 			break;
 		}
 	}
 
-	if (ok == 0 && has_duplicate_entries(seen, n_seen))
-		ok = -1;
+	if (ok == 0) {
+		const char *dup = find_duplicate_entry(seen, n_seen);
+		if (dup) {
+			snprintf(err_buf, err_cap, "duplicate entry '%s'", dup);
+			ok = -1;
+		}
+	}
 
 	for (size_t i = 0; i < n_seen; i++)
-		free(seen[i]);
+		free(seen[i].path);
 	free(seen);
 	free(copy);
 	return ok;
@@ -1107,10 +1222,12 @@ int archive_validate_and_extract(const char *archive_path, const char *dest_tmpd
 			ui_err("failed to inspect zip archive '%s'", archive_path);
 			return RICE_ERR_SOURCE;
 		}
-		int valid = validate_archive_listing(listing, 1);
+		char reason[512];
+		int valid = validate_archive_listing(listing, 1, reason, sizeof(reason));
 		free(listing);
 		if (valid != 0) {
-			ui_err("unsafe or invalid entry in archive '%s'", archive_path);
+			ui_err("unsafe or invalid entry in archive '%s': %s",
+			       archive_path, reason[0] ? reason : "validation failed");
 			return RICE_ERR_SOURCE;
 		}
 		char *ext_argv[] = {"unzip", "-q", (char *)archive_path, "-d", (char *)dest_tmpdir, NULL};
@@ -1134,10 +1251,12 @@ int archive_validate_and_extract(const char *archive_path, const char *dest_tmpd
 		ui_err("failed to inspect tar archive '%s'", archive_path);
 		return RICE_ERR_SOURCE;
 	}
-	int valid = validate_archive_listing(listing, 0);
+	char reason[512];
+	int valid = validate_archive_listing(listing, 0, reason, sizeof(reason));
 	free(listing);
 	if (valid != 0) {
-		ui_err("unsafe or invalid entry in archive '%s'", archive_path);
+		ui_err("unsafe or invalid entry in archive '%s': %s",
+		       archive_path, reason[0] ? reason : "validation failed");
 		return RICE_ERR_SOURCE;
 	}
 

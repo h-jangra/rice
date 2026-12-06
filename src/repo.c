@@ -1,5 +1,6 @@
 #include "rice.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -632,10 +633,12 @@ static char *detect_remote_default_branch(const char *repo, const char *home)
 }
 
 static int git_fetch_filtered(const char *repo, const char *home, const char *label,
-                              const char *target, const char *remote_disp,
-                              const char *refspec, int allow_fallback)
+                              const char *target, const char *remote_name,
+                              const char *remote_disp, const char *refspec,
+                              int allow_fallback)
 {
-	char *f_args[] = {"fetch", "--filter=blob:none", "--no-tags", "origin", (char *)refspec};
+	const char *rem = remote_name ? remote_name : "origin";
+	char *f_args[] = {"fetch", "--filter=blob:none", "--no-tags", (char *)rem, (char *)refspec};
 	char *err_out = NULL;
 	int rc = run_git_exec(repo, home, 2, &err_out, label, target, 5, f_args);
 	int unsupported = (err_out && strstr(err_out, "filtering not recognized") != NULL);
@@ -643,7 +646,7 @@ static int git_fetch_filtered(const char *repo, const char *home, const char *la
 	if (unsupported && allow_fallback) {
 		free(err_out);
 		err_out = NULL;
-		char *fb_args[] = {"fetch", "--no-tags", "origin", (char *)refspec};
+		char *fb_args[] = {"fetch", "--no-tags", (char *)rem, (char *)refspec};
 		rc = run_git_exec(repo, home, 2, &err_out, label, target, 4, fb_args);
 		unsupported = 0;
 	}
@@ -722,7 +725,7 @@ static int init_repo_at(const char *repo, const char *home, const char *remote)
 			}
 
 			if (git_fetch_filtered(repo, home, "Fetching metadata", norm_remote,
-			                       remote, refspec, 0) != 0) {
+			                       "origin", remote, refspec, 0) != 0) {
 				free(norm_remote);
 				free(def_branch);
 				rm_rf(repo);
@@ -981,8 +984,8 @@ int cmd_remove(int argc, char **argv)
 	if (rc != RICE_OK)
 		goto out;
 
-	char *rm_args[] = {"rm", "--cached", "-r", "--", norm};
-	int git_rc = run_git_quiet(repo, home, NULL, "failed to untrack path", 5, rm_args);
+	char *rm_args[] = {"rm", "--cached", "-r", "--sparse", "--", norm};
+	int git_rc = run_git_quiet(repo, home, NULL, "failed to untrack path", 6, rm_args);
 	free(norm);
 	if (git_rc == 0)
 		ui_ok("Untracked %s", argv[0]);
@@ -1077,7 +1080,8 @@ static int cmp_tree_child(const void *a, const void *b)
 
 static void print_tree_children(FILE *out, const struct tree_node *node, const char *prefix)
 {
-	qsort(node->kids, node->n, sizeof(*node->kids), cmp_tree_child);
+	if (node->n > 1)
+		qsort(node->kids, node->n, sizeof(*node->kids), cmp_tree_child);
 	for (size_t i = 0; i < node->n; i++) {
 		const struct tree_node *kid = node->kids[i];
 		int last = (i + 1 == node->n);
@@ -1934,13 +1938,52 @@ int cmd_pull(int argc, char **argv)
 		goto stash_finish;
 	}
 
-	if (git_fetch_filtered(repo, home, "Pulling", "origin", "origin",
-	                       "+refs/heads/*:refs/remotes/origin/*", 1) != 0) {
+	char rem_key[512];
+	snprintf(rem_key, sizeof(rem_key), "branch.%s.remote", branch);
+	char *remote = git_read_line(repo, home, 3, (char *[]){"config", "--get", rem_key});
+	if (!remote || remote[0] == '\0') {
+		free(remote);
+		const char *slash = strchr(upstream, '/');
+		if (slash && slash > upstream) {
+			size_t rlen = (size_t)(slash - upstream);
+			remote = malloc(rlen + 1);
+			if (remote) {
+				memcpy(remote, upstream, rlen);
+				remote[rlen] = '\0';
+			}
+		} else {
+			remote = rice_strdup("origin");
+		}
+	}
+	if (!remote) {
 		free(branch);
 		free(upstream);
-		rc = RICE_ERR_SOURCE;
+		rc = RICE_ERR_GENERAL;
 		goto stash_finish;
 	}
+
+	if (strcmp(remote, ".") != 0) {
+		size_t rslen = strlen("+refs/heads/*:refs/remotes/") + strlen(remote) + 3;
+		char *refspec = malloc(rslen);
+		if (!refspec) {
+			free(remote);
+			free(branch);
+			free(upstream);
+			rc = RICE_ERR_GENERAL;
+			goto stash_finish;
+		}
+		snprintf(refspec, rslen, "+refs/heads/*:refs/remotes/%s/*", remote);
+		int fetch_rc = git_fetch_filtered(repo, home, "Pulling", remote, remote, remote, refspec, 1);
+		free(refspec);
+		if (fetch_rc != 0) {
+			free(remote);
+			free(branch);
+			free(upstream);
+			rc = RICE_ERR_SOURCE;
+			goto stash_finish;
+		}
+	}
+	free(remote);
 
 	if (is_ancestor(repo, home, upstream, "HEAD")) {
 		ui_ok("Already up to date");
@@ -2052,7 +2095,7 @@ static int fetch_all_remote_refs(const char *repo, const char *home)
 	char *cfg_fetch[] = {"config", "remote.origin.fetch", (char *)refspec};
 	run_git_quiet(repo, home, NULL, NULL, 3, cfg_fetch);
 
-	return git_fetch_filtered(repo, home, "Fetching branches", "origin", "origin", refspec, 1);
+	return git_fetch_filtered(repo, home, "Fetching branches", "origin", "origin", "origin", refspec, 1);
 }
 
 static int has_staged_changes(const char *repo, const char *home, int *out_staged)
@@ -2614,6 +2657,7 @@ static int restore_file_list(const char *home, const char *repo,
 		free(hash_out);
 	}
 
+	int conflicts_skipped = 0;
 	if (n_conflicts > 0) {
 		for (size_t i = 0; i < n_conflicts; i++)
 			fprintf(stderr, "Conflict: %s\n", conflicts[i]);
@@ -2643,7 +2687,7 @@ static int restore_file_list(const char *home, const char *repo,
 				missing[n_missing++] = conflicts[i];
 			}
 		} else {
-			rc = RICE_ERR_GENERAL;
+			conflicts_skipped = 1;
 		}
 	}
 
@@ -2699,6 +2743,9 @@ static int restore_file_list(const char *home, const char *repo,
 		if (n_restored_out)
 			*n_restored_out = n_missing;
 	}
+
+	if (rc == RICE_OK && conflicts_skipped)
+		rc = RICE_ERR_CANCEL;
 
 cleanup:
 	for (size_t i = 0; i < n_existing; i++)
@@ -2984,5 +3031,231 @@ int cmd_doctor(int argc, char **argv)
 	free(rem_out);
 	free(home);
 	free(repo);
+	return rc;
+}
+
+static void fmt_bytes(unsigned long long bytes, char *buf, size_t cap)
+{
+	if (bytes >= 1024ULL * 1024ULL) {
+		unsigned long long mb = bytes / (1024ULL * 1024ULL);
+		unsigned long long tenth = ((bytes % (1024ULL * 1024ULL)) * 10ULL) / (1024ULL * 1024ULL);
+		if (mb < 10 && tenth > 0)
+			snprintf(buf, cap, "%llu.%llu MB", mb, tenth);
+		else
+			snprintf(buf, cap, "%llu MB", (bytes + 512ULL * 1024ULL) / (1024ULL * 1024ULL));
+	} else if (bytes >= 1024ULL) {
+		snprintf(buf, cap, "%llu KB", (bytes + 512ULL) / 1024ULL);
+	} else {
+		snprintf(buf, cap, "%llu B", bytes);
+	}
+}
+
+static unsigned long long dir_size_bytes(const char *path)
+{
+	DIR *d = opendir(path);
+	if (!d)
+		return 0;
+	unsigned long long total = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+			continue;
+		char *sub = path_join(path, ent->d_name);
+		if (!sub)
+			continue;
+		struct stat st;
+		if (lstat(sub, &st) == 0) {
+			if (S_ISDIR(st.st_mode))
+				total += dir_size_bytes(sub);
+			else if (S_ISREG(st.st_mode))
+				total += (unsigned long long)st.st_size;
+		}
+		free(sub);
+	}
+	closedir(d);
+	return total;
+}
+
+static int clean_push_item(char ***paths, int **is_dirs, size_t *n, size_t *cap,
+                           char *path, int is_dir)
+{
+	if (*n == *cap) {
+		size_t next = (*cap == 0) ? 16 : (*cap * 2);
+		char **gp = realloc(*paths, next * sizeof(**paths));
+		if (!gp)
+			return -1;
+		*paths = gp;
+		int *gd = realloc(*is_dirs, next * sizeof(**is_dirs));
+		if (!gd)
+			return -1;
+		*is_dirs = gd;
+		*cap = next;
+	}
+	(*paths)[*n] = path;
+	(*is_dirs)[*n] = is_dir;
+	(*n)++;
+	return 0;
+}
+
+static void print_clean_path(const char *path, const char *home)
+{
+	if (home) {
+		size_t hlen = strlen(home);
+		if (hlen > 1 && strncmp(path, home, hlen) == 0 &&
+		    (path[hlen] == '/' || path[hlen] == '\0')) {
+			printf("  ~%s\n", path + hlen);
+			return;
+		}
+	}
+	printf("  %s\n", path);
+}
+
+int cmd_clean(int argc, char **argv)
+{
+	int force = 0;
+	if (argc == 1 && (strcmp(argv[0], "-f") == 0 || strcmp(argv[0], "--force") == 0)) {
+		force = 1;
+	} else if (argc != 0) {
+		return ui_err_usage("rice clean [-f]");
+	}
+
+	char **tmp_paths = NULL, **bak_paths = NULL;
+	int *tmp_dirs = NULL, *bak_dirs = NULL;
+	size_t n_tmp = 0, cap_tmp = 0, n_bak = 0, cap_bak = 0;
+	unsigned long long tmp_bytes = 0, bak_bytes = 0;
+
+	/* 1. Scan rice-owned temporary downloads in /tmp/rice-<uid>/ */
+	char cdir[64];
+	snprintf(cdir, sizeof(cdir), "/tmp/rice-%lu", (unsigned long)getuid());
+	struct stat cst;
+	if (lstat(cdir, &cst) == 0 && S_ISDIR(cst.st_mode) && cst.st_uid == getuid()) {
+		DIR *d = opendir(cdir);
+		if (d) {
+			struct dirent *ent;
+			while ((ent = readdir(d)) != NULL) {
+				if (strncmp(ent->d_name, "rice-", 5) != 0 &&
+				    strncmp(ent->d_name, ".rice-dl-", 9) != 0)
+					continue;
+				char *p = path_join(cdir, ent->d_name);
+				if (!p)
+					continue;
+				struct stat st;
+				if (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+					if (clean_push_item(&tmp_paths, &tmp_dirs, &n_tmp, &cap_tmp, p, 0) == 0)
+						tmp_bytes += (unsigned long long)st.st_size;
+					else
+						free(p);
+				} else {
+					free(p);
+				}
+			}
+			closedir(d);
+		}
+	}
+
+	/* 2. Scan rice-managed .bak backups for tracked dotfiles in HEAD */
+	char *home = NULL, *repo = NULL;
+	struct stat rst;
+	if (repo_paths(&home, &repo) == RICE_OK && lstat(repo, &rst) == 0 && S_ISDIR(rst.st_mode)) {
+		char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", "HEAD"};
+		char *tree_out = NULL;
+		if (run_git_argv(repo, home, 1, &tree_out, 7, ls_args) == 0 && tree_out) {
+			char **files = NULL;
+			size_t n_files = 0;
+			if (split_lines(tree_out, &files, &n_files) == 0) {
+				for (size_t i = 0; i < n_files; i++) {
+					char *base = path_join(home, files[i]);
+					if (!base)
+						continue;
+					size_t blen = strlen(base);
+					int misses = 0;
+					for (int idx = 0; idx < 1000 && misses < 3; idx++) {
+						char *cand = malloc(blen + 16);
+						if (!cand)
+							break;
+						if (idx == 0)
+							snprintf(cand, blen + 16, "%s.bak", base);
+						else
+							snprintf(cand, blen + 16, "%s.bak.%d", base, idx);
+						struct stat st;
+						if (lstat(cand, &st) != 0) {
+							free(cand);
+							misses++;
+							continue;
+						}
+						misses = 0;
+						int is_d = S_ISDIR(st.st_mode);
+						unsigned long long sz = is_d ? dir_size_bytes(cand)
+						                             : (S_ISREG(st.st_mode) ? (unsigned long long)st.st_size : 0);
+						if (clean_push_item(&bak_paths, &bak_dirs, &n_bak, &cap_bak, cand, is_d) == 0)
+							bak_bytes += sz;
+						else
+							free(cand);
+					}
+					free(base);
+				}
+				free(files);
+			}
+		}
+		free(tree_out);
+	}
+	char tmp_sz[32], bak_sz[32];
+	fmt_bytes(tmp_bytes, tmp_sz, sizeof(tmp_sz));
+	fmt_bytes(bak_bytes, bak_sz, sizeof(bak_sz));
+	printf("Temporary downloads: %zu %s (%s)\n", n_tmp, n_tmp == 1 ? "file" : "files", tmp_sz);
+	for (size_t i = 0; i < n_tmp; i++)
+		print_clean_path(tmp_paths[i], home);
+	printf("Managed backups:     %zu %s (%s)\n", n_bak, n_bak == 1 ? "file" : "files", bak_sz);
+	for (size_t i = 0; i < n_bak; i++)
+		print_clean_path(bak_paths[i], home);
+
+	free(home);
+	free(repo);
+
+	int rc = RICE_OK;
+	if (n_tmp == 0 && n_bak == 0) {
+		ui_ok("Nothing to clean");
+		goto out;
+	}
+
+	if (!force) {
+		printf("\n");
+		if (!ui_confirm("Remove these files?")) {
+			rc = RICE_ERR_CANCEL;
+			goto out;
+		}
+	}
+
+	size_t removed = 0, failed = 0;
+	for (size_t i = 0; i < n_tmp; i++) {
+		if (unlink(tmp_paths[i]) == 0)
+			removed++;
+		else
+			failed++;
+	}
+	for (size_t i = 0; i < n_bak; i++) {
+		int r = bak_dirs[i] ? rm_rf(bak_paths[i]) : unlink(bak_paths[i]);
+		if (r == 0)
+			removed++;
+		else
+			failed++;
+	}
+
+	if (failed > 0) {
+		ui_err("failed to remove %zu file(s)", failed);
+		rc = RICE_ERR_FS;
+	} else {
+		ui_ok("Removed %zu %s", removed, removed == 1 ? "file" : "files");
+	}
+
+out:
+	for (size_t i = 0; i < n_tmp; i++)
+		free(tmp_paths[i]);
+	for (size_t i = 0; i < n_bak; i++)
+		free(bak_paths[i]);
+	free(tmp_paths);
+	free(bak_paths);
+	free(tmp_dirs);
+	free(bak_dirs);
 	return rc;
 }

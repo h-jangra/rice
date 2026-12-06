@@ -6,7 +6,7 @@ _rice() {
     local all_cmds="init add a remove rm list ls status st diff d push p pull pl switch sw branches br restore rs install i bin doctor help version"
 
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=($(compgen -W "$all_cmds -h --help -V --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "$all_cmds -h --help -v --version" -- "$cur"))
         return 0
     fi
 
@@ -23,11 +23,11 @@ _rice() {
                 return 0
             fi
             if [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=($(compgen -W "list remove --tag --name -h --help" -- "$cur"))
+                COMPREPLY=($(compgen -W "list ls remove rm --tag --name -h --help" -- "$cur"))
                 [[ "$cur" != -* ]] && COMPREPLY+=($(compgen -f -- "$cur"))
                 return 0
             fi
-            if [[ "${COMP_WORDS[2]}" == "remove" && $COMP_CWORD -eq 3 && "$cur" != -* ]]; then
+            if [[ ( "${COMP_WORDS[2]}" == "remove" || "${COMP_WORDS[2]}" == "rm" ) && "$cur" != -* ]]; then
                 local mdir="${XDG_DATA_HOME:-$HOME/.local/share}/rice/bins"
                 if [[ -d "$mdir" ]]; then
                     local names=()
@@ -38,7 +38,11 @@ _rice() {
                 fi
                 return 0
             fi
-            if [[ "${COMP_WORDS[2]}" == "list" || "${COMP_WORDS[2]}" == "remove" ]]; then
+            if [[ "${COMP_WORDS[2]}" == "remove" || "${COMP_WORDS[2]}" == "rm" ]]; then
+                COMPREPLY=($(compgen -W "-f --force -h --help" -- "$cur"))
+                return 0
+            fi
+            if [[ "${COMP_WORDS[2]}" == "list" || "${COMP_WORDS[2]}" == "ls" ]]; then
                 COMPREPLY=($(compgen -W "-h --help" -- "$cur"))
             elif [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "--tag --name -h --help" -- "$cur"))

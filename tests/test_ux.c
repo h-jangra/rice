@@ -153,6 +153,25 @@ static void test_subprocess_failures_and_progress(void)
 	ui_progress_finish(&utf8_sp, 1, NULL);
 	ui_progress_finish(&narrow_bar, 1, NULL);
 
+	/* Download progress formatting: known total shows bar + bytes + %, unknown shows bytes only */
+	struct ui_progress dl_known;
+	ui_spinner_start(&dl_known, "Downloading", "Genshin");
+	ui_progress_bytes(&dl_known, 13002342LL, 52428800LL);
+	assert(dl_known.is_bar == 1);
+	assert(dl_known.last_pct == 24);
+	ui_format_progress_line(&dl_known, 120, 0, fmt_buf, sizeof(fmt_buf));
+	assert(strstr(fmt_buf, "Downloading Genshin... 12.4 / 50 MB (24%)") != NULL);
+	ui_progress_finish(&dl_known, 1, NULL);
+
+	struct ui_progress dl_unknown;
+	ui_spinner_start(&dl_unknown, "Downloading", "Genshin");
+	ui_progress_bytes(&dl_unknown, 13002342LL, 0);
+	assert(dl_unknown.is_bar == 0);
+	ui_format_progress_line(&dl_unknown, 120, 0, fmt_buf, sizeof(fmt_buf));
+	assert(strstr(fmt_buf, "Downloading Genshin... 12.4 MB") != NULL);
+	assert(strchr(fmt_buf, '%') == NULL);
+	ui_progress_finish(&dl_unknown, 1, NULL);
+
 	/* Large (>64KB) file copy exercises progress path + exact copy */
 	char tmpl[] = "/tmp/rice-ui-prog-XXXXXX";
 	char *dir = mkdtemp(tmpl);

@@ -655,6 +655,69 @@ static void test_path_handling_and_list(void)
 	rm_rf_test(home);
 }
 
+static void test_remove_absent_file(void)
+{
+	char rem_tmpl[] = "/tmp/rice-rm-abs-rem-XXXXXX";
+	char seed_tmpl[] = "/tmp/rice-rm-abs-seed-XXXXXX";
+	char h_tmpl[] = "/tmp/rice-rm-abs-home-XXXXXX";
+	char *rem_dir = mkdtemp(rem_tmpl);
+	char *seed_dir = mkdtemp(seed_tmpl);
+	char *h_dir = mkdtemp(h_tmpl);
+	assert(rem_dir && seed_dir && h_dir);
+
+	char *mk_rem[] = {"git", "init", "--bare", rem_dir, NULL};
+	assert(run_process(mk_rem) == 0);
+	char *cfg_flt[] = {"git", "--git-dir", rem_dir, "config", "uploadpack.allowFilter", "true", NULL};
+	assert(run_process(cfg_flt) == 0);
+
+	char cmd[2048];
+	snprintf(cmd, sizeof(cmd),
+	         "git -C '%s' init -b main && git -C '%s' config user.name T && "
+	         "git -C '%s' config user.email t@e && "
+	         "printf 'key=val\\n' > '%s/.rice.ini' && "
+	         "printf 'export A=1\\n' > '%s/.bashrc' && "
+	         "git -C '%s' add .rice.ini .bashrc && git -C '%s' commit -m seed && "
+	         "git -C '%s' push '%s' HEAD:main && "
+	         "git --git-dir='%s' symbolic-ref HEAD refs/heads/main",
+	         seed_dir, seed_dir, seed_dir, seed_dir, seed_dir,
+	         seed_dir, seed_dir, seed_dir, rem_dir, rem_dir);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+	assert(setenv("HOME", h_dir, 1) == 0);
+	assert(run_process((char *[]){"./rice", "init", rem_dir, NULL}) == RICE_OK);
+
+	char *rice_dir = path_join(h_dir, ".rice");
+	char *rice_ini = path_join(h_dir, ".rice.ini");
+	assert(file_exists(rice_ini) == 0);
+
+	/* .rice.ini is tracked in the index (skip-worktree) before rice rm */
+	char *out = NULL;
+	char *ls_idx[] = {"git", "--git-dir", rice_dir, "ls-files", NULL};
+	assert(run_process_capture(ls_idx, &out) == 0 && out &&
+	       strstr(out, ".rice.ini") != NULL && strstr(out, ".bashrc") != NULL);
+	free(out);
+	out = NULL;
+
+	/* rice rm on absent file removes it from index without creating it on disk */
+	assert(run_process((char *[]){"./rice", "rm", rice_ini, NULL}) == RICE_OK);
+	assert(file_exists(rice_ini) == 0);
+
+	assert(run_process_capture(ls_idx, &out) == 0 && out &&
+	       strstr(out, ".rice.ini") == NULL && strstr(out, ".bashrc") != NULL);
+	free(out);
+	out = NULL;
+
+	assert(run_process_capture((char *[]){"./rice", "ls", NULL}, &out) == RICE_OK && out &&
+	       strstr(out, ".rice.ini") == NULL && strstr(out, ".bashrc") != NULL);
+	free(out);
+
+	free(rice_ini);
+	free(rice_dir);
+	rm_rf_test(rem_dir);
+	rm_rf_test(seed_dir);
+	rm_rf_test(h_dir);
+}
+
 int main(void)
 {
 	assert(freopen("/dev/null", "r", stdin) != NULL);
@@ -959,6 +1022,7 @@ int main(void)
 	test_branches_switch_and_status();
 	test_metadata_only_switch();
 	test_path_handling_and_list();
+	test_remove_absent_file();
 
 	printf("test_repo: all tests passed\n");
 	return 0;

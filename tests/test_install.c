@@ -3,10 +3,13 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void write_text(const char *path, const char *text)
@@ -293,6 +296,7 @@ static void test_git_repo_install(void)
 	free(tmp);
 	free(home);
 	free(seed);
+	if (saved_tmp) { setenv("TMPDIR", saved_tmp, 1); free(saved_tmp); } else unsetenv("TMPDIR");
 	rm_rf(root);
 }
 
@@ -335,6 +339,8 @@ static void test_install_edit(void)
 	char *tar_argv[] = {"tar", "-czf", tgz, "-C", src, ".", NULL};
 	assert(run_process(tar_argv) == 0);
 
+	const char *old_tmp = getenv("TMPDIR");
+	char *saved_tmp = old_tmp ? strdup(old_tmp) : NULL;
 	assert(setenv("HOME", home, 1) == 0);
 	assert(setenv("TMPDIR", tmp, 1) == 0);
 
@@ -441,8 +447,11 @@ static void test_install_edit(void)
 	/* 8. GitHub release/archive URL is treated as direct URL, not git repo */
 	char *gh_rel[] = {"./rice", "i", "-e", "https://github.com/user/repo/releases/download/v1.0/pkg.zip", NULL};
 	char *gh_out = NULL, *gh_err = NULL;
+	const char *old_path = getenv("PATH");
+	char *saved_path = old_path ? strdup(old_path) : NULL;
 	assert(setenv("PATH", "/nonexistent", 1) == 0);
 	assert(run_process_io(gh_rel, &gh_out, &gh_err) == RICE_ERR_DEP);
+	if (saved_path) { setenv("PATH", saved_path, 1); free(saved_path); }
 	assert(gh_err && strstr(gh_err, "curl") != NULL);
 	free(gh_out);
 	free(gh_err);
@@ -471,6 +480,7 @@ static void test_install_edit(void)
 	free(src);
 	free(tmp);
 	free(home);
+	if (saved_tmp) { setenv("TMPDIR", saved_tmp, 1); free(saved_tmp); } else unsetenv("TMPDIR");
 	rm_rf(root);
 }
 
@@ -559,6 +569,10 @@ static void test_install_fetch_strategies(void)
 	snprintf(new_path, sizeof(new_path), "%s:%s", bindir, old_path ? old_path : "");
 	assert(setenv("HOME", home, 1) == 0);
 	assert(setenv("PATH", new_path, 1) == 0);
+
+	char clr[128];
+	snprintf(clr, sizeof(clr), "rm -f /tmp/rice-%lu/rice-*", (unsigned long)getuid());
+	assert(run_process((char *[]){"sh", "-c", clr, NULL}) == 0);
 
 	/* 1. GitHub whole repo -> tarball (preserves symlinks, no .git) */
 	char *dst_gh = path_join(root, "dst_gh");
@@ -760,6 +774,519 @@ static void test_zip_install_behavior(void)
 	rm_rf(root);
 }
 
+static void test_install_download_cache(void)
+{
+	char root_tmpl[] = "/tmp/rice-cache-test-XXXXXX";
+	char *root = mkdtemp(root_tmpl);
+	assert(root != NULL);
+
+	char *home = path_join(root, "home");
+	char *mockbin = path_join(root, "bin");
+	char *src_dir = path_join(root, "src");
+	char *dst_dir = path_join(root, "dst");
+	char *tgz = path_join(root, "pkg.tar.gz");
+	char *curl_log = path_join(root, "curl.log");
+	assert(mkdir_p(home) == 0 && mkdir_p(mockbin) == 0 &&
+	       mkdir_p(src_dir) == 0 && mkdir_p(dst_dir) == 0);
+
+	char *f1 = path_join(src_dir, "hello.txt");
+	write_text(f1, "cached-hello\n");
+	char *tar_cmd[] = {"tar", "-czf", tgz, "-C", src_dir, "hello.txt", NULL};
+	assert(run_process(tar_cmd) == 0);
+
+	/* Mock curl: fails on fail.tar.gz (writing partial bytes), sleeps on slow.tar.gz, serves tgz otherwise */
+	char *mock_curl = path_join(mockbin, "curl");
+	char script[2048];
+	snprintf(script, sizeof(script),
+	         "#!/bin/sh\n"
+	         "out=''\n"
+	         "url=''\n"
+	         "while [ \"$#\" -gt 0 ]; do\n"
+	         "  case \"$1\" in\n"
+	         "    -o) out=\"$2\"; shift 2;;\n"
+	         "    --) url=\"$2\"; break;;\n"
+	         "    -*) shift;;\n"
+	         "    *) url=\"$1\"; shift;;\n"
+	         "  esac\n"
+	         "done\n"
+	         "printf '%%s\\n' \"$url\" >> '%s'\n"
+	         "case \"$url\" in\n"
+	         "  *fail.tar.gz) printf 'partial' > \"$out\"; exit 22;;\n"
+	         "  *slow.tar.gz) printf 'partial' > \"$out\"; sleep 5; exit 0;;\n"
+	         "  *) cp '%s' \"$out\"; exit 0;;\n"
+	         "esac\n",
+	         curl_log, tgz);
+	write_text(mock_curl, script);
+	assert(chmod(mock_curl, 0755) == 0);
+
+	const char *old_home = getenv("HOME");
+	const char *old_path = getenv("PATH");
+	char *saved_home = old_home ? strdup(old_home) : NULL;
+	char *saved_path = old_path ? strdup(old_path) : NULL;
+	char *new_path = malloc(strlen(mockbin) + strlen(saved_path ? saved_path : "") + 2);
+	assert(new_path != NULL);
+	sprintf(new_path, "%s:%s", mockbin, saved_path ? saved_path : "");
+	assert(setenv("HOME", home, 1) == 0);
+	assert(setenv("PATH", new_path, 1) == 0);
+
+	/* Unrelated file in /tmp/rice-<uid> must never be removed */
+	char cache_dir[64];
+	snprintf(cache_dir, sizeof(cache_dir), "/tmp/rice-%lu", (unsigned long)getuid());
+	assert(mkdir_p(cache_dir) == 0);
+	char *keep_file = path_join(cache_dir, "unrelated-keep.txt");
+	write_text(keep_file, "keep-me\n");
+
+	/* Start with clean rice-* entries for these test URLs */
+	char clr_cmd[256];
+	snprintf(clr_cmd, sizeof(clr_cmd), "rm -f '%s'/rice-*cache-test* '%s'/.rice-dl-*", cache_dir, cache_dir);
+	assert(run_process((char *[]){"sh", "-c", clr_cmd, NULL}) == 0);
+
+	char cmd[2048];
+	const char *url = "https://example.com/cache-test-pkg.tar.gz";
+	const char *url2 = "https://example.com/cache-test-pkg2.tar.gz";
+
+	/* 1. Cache miss + failed install (no editor) -> downloads once and preserves cache */
+	snprintf(cmd, sizeof(cmd),
+	         "VISUAL='' EDITOR='' ./rice install --edit '%s'", url);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) != RICE_OK);
+
+	char logbuf[4096];
+	read_text(curl_log, logbuf, sizeof(logbuf));
+	int count = 0;
+	for (char *p = logbuf; (p = strstr(p, url)) != NULL; p += strlen(url))
+		count++;
+	assert(count == 1);
+
+	/* 2. Repeated failed install -> cache hit (curl NOT called again) */
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) != RICE_OK);
+	read_text(curl_log, logbuf, sizeof(logbuf));
+	count = 0;
+	for (char *p = logbuf; (p = strstr(p, url)) != NULL; p += strlen(url))
+		count++;
+	assert(count == 1);
+
+	/* 3. Successful install -> reuses cache AND keeps cached archive */
+	char *inst_ok[] = {"./rice", "install", (char *)url, dst_dir, NULL};
+	assert(run_process(inst_ok) == RICE_OK);
+	char *dst_f = path_join(dst_dir, "hello.txt");
+	assert(file_exists(dst_f) == 1);
+
+	/* 4. Repeated successful install -> STILL reuses cache (curl NOT called again) */
+	assert(unlink(dst_f) == 0);
+	assert(run_process(inst_ok) == RICE_OK);
+	assert(file_exists(dst_f) == 1);
+	read_text(curl_log, logbuf, sizeof(logbuf));
+	count = 0;
+	for (char *p = logbuf; (p = strstr(p, url)) != NULL; p += strlen(url))
+		count++;
+	assert(count == 1);
+	assert(file_exists(keep_file) == 1);
+
+	/* 5. Different URL gets its own cache entry and downloads */
+	assert(unlink(dst_f) == 0);
+	assert(run_process((char *[]){"./rice", "install", (char *)url2, dst_dir, NULL}) == RICE_OK);
+	read_text(curl_log, logbuf, sizeof(logbuf));
+	assert(strstr(logbuf, url2) != NULL);
+
+	/* 6. Failed download and SIGINT-interrupted download leave no temp or cache files */
+	assert(run_process((char *[]){"./rice", "install", "https://example.com/cache-test-fail.tar.gz", dst_dir, NULL}) != RICE_OK);
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		execl("./rice", "rice", "install", "https://example.com/cache-test-slow.tar.gz", dst_dir, (char *)NULL);
+		_exit(127);
+	}
+	struct timespec ts = {0, 150000000L};
+	nanosleep(&ts, NULL);
+	kill(pid, SIGINT);
+	int wst = 0;
+	assert(waitpid(pid, &wst, 0) == pid);
+	snprintf(clr_cmd, sizeof(clr_cmd), "ls '%s'/.rice-dl-* '%s'/rice-*cache-test-slow* 2>/dev/null | wc -l", cache_dir, cache_dir);
+	char *chk_out = NULL;
+	assert(run_process_capture((char *[]){"sh", "-c", clr_cmd, NULL}, &chk_out) == 0);
+	assert(chk_out && atoi(chk_out) == 0);
+	free(chk_out);
+
+	/* 7. Corrupt cached archive is removed and re-downloaded */
+	assert(unlink(dst_f) == 0);
+	free(dst_f);
+	snprintf(clr_cmd, sizeof(clr_cmd), "for f in '%s'/rice-*cache-test-pkg.tar.gz; do printf 'bad' > \"$f\"; done", cache_dir);
+	assert(run_process((char *[]){"sh", "-c", clr_cmd, NULL}) == 0);
+	assert(run_process(inst_ok) == RICE_OK);
+	read_text(curl_log, logbuf, sizeof(logbuf));
+	count = 0;
+	for (char *p = logbuf; (p = strstr(p, url)) != NULL; p += strlen(url))
+		count++;
+	assert(count == 2);
+	assert(file_exists(keep_file) == 1);
+
+	unlink(keep_file);
+	free(keep_file);
+	snprintf(clr_cmd, sizeof(clr_cmd), "rm -f '%s'/rice-*cache-test*", cache_dir);
+	assert(run_process((char *[]){"sh", "-c", clr_cmd, NULL}) == 0);
+	if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }
+	if (saved_path) { setenv("PATH", saved_path, 1); free(saved_path); }
+	free(new_path);
+	free(curl_log);
+	free(tgz);
+	free(f1);
+	free(dst_dir);
+	free(src_dir);
+	free(mock_curl);
+	free(mockbin);
+	free(home);
+	rm_rf(root);
+}
+
+static void test_tar_archive_default_dest_and_edit_rollback(void)
+{
+	char tmpl[] = "/tmp/rice-tar-dst-XXXXXX";
+	char *root = mkdtemp(tmpl);
+	assert(root != NULL);
+
+	char *src = path_join(root, "src");
+	char *work = path_join(root, "work");
+	assert(mkdir_p(src) == 0 && mkdir_p(work) == 0);
+	char *sf = path_join(src, "hello.txt");
+	write_text(sf, "hi-tar\n");
+
+	char *rice_bin = path_normalize("./rice");
+	assert(rice_bin != NULL);
+
+	const char *exts[] = {"pkg1.tar.gz", "pkg2.tgz", "pkg3.tar.xz", "pkg4.tar.zst"};
+	const char *dirs[] = {"pkg1", "pkg2", "pkg3", "pkg4"};
+	const char *flags[] = {"-czf", "-czf", "-cJf", "--zstd -cf"};
+
+	char cmd[2048];
+	char buf[64];
+	for (size_t i = 0; i < 4; i++) {
+		char *arc = path_join(root, exts[i]);
+		snprintf(cmd, sizeof(cmd), "tar %s '%s' -C '%s' .", flags[i], arc, src);
+		assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == 0);
+
+		snprintf(cmd, sizeof(cmd), "cd '%s' && '%s' install '%s'", work, rice_bin, arc);
+		assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == RICE_OK);
+
+		char *out_rel = path_join(dirs[i], "hello.txt");
+		char *out_path = path_join(work, out_rel);
+		read_text(out_path, buf, sizeof(buf));
+		assert(strcmp(buf, "hi-tar\n") == 0);
+		free(out_rel);
+		free(out_path);
+		free(arc);
+	}
+
+	/* rice install -e: no leading space in manifest and transactional rollback on failure */
+	char *ed_dir = path_join(root, "ed_src");
+	char *ok_dst = path_join(root, "ed_ok");
+	char *ro_dst = path_join(root, "ed_ro");
+	assert(mkdir_p(ed_dir) == 0 && mkdir_p(ok_dst) == 0 && mkdir_p(ro_dst) == 0);
+	char *ea = path_join(ed_dir, "a.txt");
+	char *eb = path_join(ed_dir, "b.txt");
+	write_text(ea, "new-a\n");
+	write_text(eb, "new-b\n");
+
+	char *existing_a = path_join(ok_dst, "a.txt");
+	write_text(existing_a, "old-a\n");
+	assert(chmod(ro_dst, 0555) == 0);
+
+	char *fake_ed = path_join(root, "ed_check.sh");
+	char *first_line_log = path_join(root, "first_line.txt");
+	char ed_script[2048];
+	snprintf(ed_script, sizeof(ed_script),
+	         "#!/bin/sh\n"
+	         "grep -v '^#' \"$1\" | grep -v '^$' | head -n 1 > '%s'\n"
+	         "printf 'a.txt : %s/a.txt\\nb.txt : %s/b.txt\\n' > \"$1\"\n",
+	         first_line_log, ok_dst, ro_dst);
+	write_text(fake_ed, ed_script);
+	assert(chmod(fake_ed, 0755) == 0);
+
+	/* Ensure sudo is not found so writing to ro_dst fails and triggers rollback */
+	const char *old_path = getenv("PATH");
+	char *saved_path = old_path ? strdup(old_path) : NULL;
+	assert(setenv("PATH", "/bin:/usr/bin", 1) == 0);
+	/* Use a subshell with PATH lacking sudo if /usr/bin/sudo exists: point PATH to empty dir with symlinks or fake failing sudo */
+	char *nobin = path_join(root, "nobin");
+	assert(mkdir_p(nobin) == 0);
+	char *fail_sudo = path_join(nobin, "sudo");
+	write_text(fail_sudo, "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then exit 0; fi\nexit 1\n");
+	assert(chmod(fail_sudo, 0755) == 0);
+	char new_path[2200];
+	snprintf(new_path, sizeof(new_path), "%s:%s", nobin, old_path ? old_path : "");
+	assert(setenv("PATH", new_path, 1) == 0);
+
+	snprintf(cmd, sizeof(cmd), "printf 'y\\n' | VISUAL='%s' '%s' install -e '%s'",
+	         fake_ed, rice_bin, ed_dir);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) != RICE_OK);
+
+	/* First non-comment line in generated manifest has no leading whitespace */
+	char fline[128];
+	read_text(first_line_log, fline, sizeof(fline));
+	assert(fline[0] != ' ' && fline[0] != '\t');
+
+	/* Rollback restored old-a and left no b.txt or temp/bak files */
+	read_text(existing_a, buf, sizeof(buf));
+	assert(strcmp(buf, "old-a\n") == 0);
+	char *b_out = path_join(ro_dst, "b.txt");
+	assert(file_exists(b_out) == 0);
+
+	assert(chmod(ro_dst, 0755) == 0);
+	if (saved_path) {
+		setenv("PATH", saved_path, 1);
+		free(saved_path);
+	}
+	free(b_out);
+	free(fail_sudo);
+	free(nobin);
+	free(first_line_log);
+	free(fake_ed);
+	free(existing_a);
+	free(eb);
+	free(ea);
+	free(ro_dst);
+	free(ok_dst);
+	free(ed_dir);
+	free(rice_bin);
+	free(sf);
+	free(work);
+	free(src);
+	rm_rf(root);
+}
+
+static void test_install_privileged_destinations(void)
+{
+	char tmpl[] = "/tmp/rice-priv-XXXXXX";
+	char *root = mkdtemp(tmpl);
+	assert(root != NULL);
+
+	char *bindir = path_join(root, "bin");
+	char *src_dir = path_join(root, "src");
+	char *writ_dst = path_join(root, "writable");
+	char *priv_dst = path_join(root, "priv");
+	assert(mkdir_p(bindir) == 0 && mkdir_p(src_dir) == 0 &&
+	       mkdir_p(writ_dst) == 0 && mkdir_p(priv_dst) == 0);
+
+	char *f1 = path_join(src_dir, "tool.sh");
+	char *f2 = path_join(src_dir, "conf.txt");
+	write_text(f1, "#!/bin/sh\necho hi\n");
+	assert(chmod(f1, 0755) == 0);
+	write_text(f2, "cfg=1\n");
+
+	char *sudo_log = path_join(root, "sudo.log");
+	char *sudo_mode = path_join(root, "sudo.mode");
+	char *mock_sudo = path_join(bindir, "sudo");
+	char sudo_script[4096];
+	snprintf(sudo_script, sizeof(sudo_script),
+	         "#!/bin/sh\n"
+	         "echo \"$*\" >> '%s'\n"
+	         "mode=$(cat '%s' 2>/dev/null || echo ok)\n"
+	         "if [ \"$1\" = \"-v\" ]; then\n"
+	         "  [ \"$mode\" = \"auth_fail\" ] && exit 1\n"
+	         "  exit 0\n"
+	         "fi\n"
+	         "if [ \"$mode\" = \"fail_second\" ]; then\n"
+	         "  case \"$*\" in\n"
+	         "    *rice-priv-cp*)\n"
+	         "      cnt_file='%s/cp.cnt'\n"
+	         "      c=$(cat \"$cnt_file\" 2>/dev/null || echo 0)\n"
+	         "      c=$((c + 1))\n"
+	         "      echo \"$c\" > \"$cnt_file\"\n"
+	         "      if [ \"$c\" -ge 2 ]; then\n"
+	         "        exit 1\n"
+	         "      fi\n"
+	         "      ;;\n"
+	         "  esac\n"
+	         "fi\n"
+	         "find '%s' -type d -exec chmod u+w {} +\n"
+	         "\"$@\"\n"
+	         "rc=$?\n"
+	         "find '%s' -type d -exec chmod 0555 {} +\n"
+	         "exit $rc\n",
+	         sudo_log, sudo_mode, root, priv_dst, priv_dst);
+	write_text(mock_sudo, sudo_script);
+	assert(chmod(mock_sudo, 0755) == 0);
+
+	const char *old_path = getenv("PATH");
+	char *saved_path = old_path ? strdup(old_path) : NULL;
+	char new_path[2200];
+	snprintf(new_path, sizeof(new_path), "%s:%s", bindir, old_path ? old_path : "");
+	assert(setenv("PATH", new_path, 1) == 0);
+
+	/* 1. Writable destination must NOT invoke sudo */
+	write_text(sudo_mode, "ok");
+	assert(run_process((char *[]){"./rice", "install", f1, writ_dst, NULL}) == RICE_OK);
+	assert(file_exists(sudo_log) == 0);
+
+	/* 2. Privileged single-file destination uses sudo -v + sudo fs op and preserves 0755 */
+	assert(chmod(priv_dst, 0555) == 0);
+	char *priv_tool = path_join(priv_dst, "nested/tool.sh");
+	assert(run_process((char *[]){"./rice", "install", f1, priv_tool, NULL}) == RICE_OK);
+	assert(file_exists(sudo_log) == 1);
+	struct stat st;
+	assert(lstat(priv_tool, &st) == 0 && (st.st_mode & 0777) == 0755);
+	char buf[128];
+	read_text(priv_tool, buf, sizeof(buf));
+	assert(strcmp(buf, "#!/bin/sh\necho hi\n") == 0);
+
+	/* Verify rice itself was never rerun under sudo */
+	char log_buf[4096];
+	read_text(sudo_log, log_buf, sizeof(log_buf));
+	assert(strstr(log_buf, "-v") != NULL);
+	assert(strstr(log_buf, "./rice") == NULL);
+
+	/* 3. Authentication failure aborts cleanly without touching destination */
+	write_text(sudo_mode, "auth_fail");
+	char *priv_f2 = path_join(priv_dst, "conf.txt");
+	assert(run_process((char *[]){"./rice", "install", f2, priv_f2, NULL}) == RICE_ERR_CANCEL);
+	assert(file_exists(priv_f2) == 0);
+
+	/* 4. Partial-install failure rolls back existing file and leaves no temp/bak files */
+	write_text(sudo_mode, "ok");
+	char *priv_dir2 = path_join(priv_dst, "pkg");
+	assert(run_process((char *[]){"./rice", "install", src_dir, priv_dir2, NULL}) == RICE_OK);
+	char *installed_conf = path_join(priv_dir2, "conf.txt");
+	read_text(installed_conf, buf, sizeof(buf));
+	assert(strcmp(buf, "cfg=1\n") == 0);
+
+	/* Update src_dir/conf.txt and fail during 2nd file copy in priv_dir2 */
+	write_text(f2, "cfg=2\n");
+	write_text(sudo_mode, "fail_second");
+	char *rice_bin = path_normalize("./rice");
+	assert(rice_bin != NULL);
+	char cmd[1024];
+	snprintf(cmd, sizeof(cmd), "printf 'y\\ny\\n' | '%s' install '%s' '%s'",
+	         rice_bin, src_dir, priv_dir2);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) != RICE_OK);
+	read_text(installed_conf, buf, sizeof(buf));
+	assert(strcmp(buf, "cfg=1\n") == 0);
+
+	{
+		char ucmd[512];
+		snprintf(ucmd, sizeof(ucmd), "find '%s' -type d -exec chmod 0755 {} +", priv_dst);
+		assert(run_process((char *[]){"sh", "-c", ucmd, NULL}) == 0);
+	}
+	if (saved_path) {
+		setenv("PATH", saved_path, 1);
+		free(saved_path);
+	}
+	free(rice_bin);
+	free(installed_conf);
+	free(priv_dir2);
+	free(priv_f2);
+	free(priv_tool);
+	free(mock_sudo);
+	free(sudo_mode);
+	free(sudo_log);
+	free(f2);
+	free(f1);
+	free(priv_dst);
+	free(writ_dst);
+	free(src_dir);
+	free(bindir);
+	rm_rf(root);
+}
+
+static void test_install_batch_eof_mode(void)
+{
+	char tmpl[] = "/tmp/rice-batch-eof-XXXXXX";
+	char *root = mkdtemp(tmpl);
+	assert(root != NULL);
+
+	char *bindir = path_join(root, "bin");
+	char *work = path_join(root, "work");
+	char *src1 = path_join(root, "src1.txt");
+	char *src2 = path_join(root, "src2.txt");
+	assert(mkdir_p(bindir) == 0 && mkdir_p(work) == 0);
+	write_text(src1, "url-one\n");
+	write_text(src2, "url-two\n");
+
+	char *fake_curl = path_join(bindir, "curl");
+	char *curl_log = path_join(root, "curl.log");
+	char script[2048];
+	snprintf(script, sizeof(script),
+	         "#!/bin/sh\n"
+	         "out=''\n"
+	         "url=''\n"
+	         "while [ $# -gt 0 ]; do\n"
+	         "  case \"$1\" in\n"
+	         "    -o) out=\"$2\"; shift 2;;\n"
+	         "    --) url=\"$2\"; break;;\n"
+	         "    *) url=\"$1\"; shift;;\n"
+	         "  esac\n"
+	         "done\n"
+	         "echo \"$url\" >> '%s'\n"
+	         "case \"$url\" in\n"
+	         "  *one.txt) cp '%s' \"$out\";;\n"
+	         "  *two.txt) cp '%s' \"$out\";;\n"
+	         "  *fail.txt) exit 22;;\n"
+	         "  *) exit 22;;\n"
+	         "esac\n",
+	         curl_log, src1, src2);
+	write_text(fake_curl, script);
+	assert(chmod(fake_curl, 0755) == 0);
+
+	const char *old_path = getenv("PATH");
+	char *saved_path = old_path ? strdup(old_path) : NULL;
+	char new_path[2200];
+	snprintf(new_path, sizeof(new_path), "%s:%s", bindir, old_path ? old_path : "");
+	assert(setenv("PATH", new_path, 1) == 0);
+
+	char *rice_bin = path_normalize("./rice");
+	assert(rice_bin != NULL);
+
+	/* 1. Empty / comment-only input exits 0 without invoking curl */
+	char cmd[4096];
+	snprintf(cmd, sizeof(cmd), "cd '%s' && printf '\\n# comment\\n   \\n' | '%s' i",
+	         work, rice_bin);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) == RICE_OK);
+	assert(file_exists(curl_log) == 0);
+
+	/* 2. Multiple URLs collected until EOF, then installed sequentially with progress */
+	snprintf(cmd, sizeof(cmd),
+	         "cd '%s' && printf 'https://example.com/one.txt\\nhttps://example.com/two.txt\\n' | '%s' i",
+	         work, rice_bin);
+	char *out = NULL, *err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_OK);
+	assert(out && strstr(out, "Installing 2 source(s)") != NULL);
+	assert(strstr(out, "[1/2]") != NULL && strstr(out, "[2/2]") != NULL);
+	assert(strstr(out, "Installed 2 source(s)") != NULL);
+	free(out);
+	free(err);
+
+	char *dst1 = path_join(work, "one.txt");
+	char *dst2 = path_join(work, "two.txt");
+	char buf[64];
+	read_text(dst1, buf, sizeof(buf));
+	assert(strcmp(buf, "url-one\n") == 0);
+	read_text(dst2, buf, sizeof(buf));
+	assert(strcmp(buf, "url-two\n") == 0);
+
+	/* 3. Invalid entry + failing download do not prevent remaining valid URLs from installing */
+	unlink(dst1);
+	unlink(dst2);
+	snprintf(cmd, sizeof(cmd),
+	         "cd '%s' && printf 'https://example.com/one.txt\\n./nonexistent-bad-entry\\nhttps://example.com/fail.txt\\nhttps://example.com/two.txt\\n' | '%s' i",
+	         work, rice_bin);
+	assert(run_process((char *[]){"sh", "-c", cmd, NULL}) != RICE_OK);
+	assert(file_exists(dst1) == 1);
+	assert(file_exists(dst2) == 1);
+
+	if (saved_path) {
+		setenv("PATH", saved_path, 1);
+		free(saved_path);
+	}
+	free(dst2);
+	free(dst1);
+	free(rice_bin);
+	free(curl_log);
+	free(fake_curl);
+	free(src2);
+	free(src1);
+	free(work);
+	free(bindir);
+	rm_rf(root);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/rice-p5-XXXXXX";
@@ -849,9 +1376,19 @@ int main(void)
 		"  elif mode == 'symlink':\n"
 		"    ti = tarfile.TarInfo('sub/lnk'); ti.type = tarfile.SYMTYPE; ti.linkname = '../../etc/passwd'\n"
 		"    tf.addfile(ti)\n"
-		"  elif mode == 'hardlink':\n"
+		"  elif mode == 'hardlink_missing':\n"
+		"    hl = tarfile.TarInfo('b'); hl.type = tarfile.LNKTYPE; hl.linkname = 'missing'\n"
+		"    tf.addfile(hl)\n"
+		"  elif mode == 'hardlink_trav':\n"
+		"    hl = tarfile.TarInfo('b'); hl.type = tarfile.LNKTYPE; hl.linkname = '../outside'\n"
+		"    tf.addfile(hl)\n"
+		"  elif mode == 'hardlink_abs':\n"
+		"    hl = tarfile.TarInfo('b'); hl.type = tarfile.LNKTYPE; hl.linkname = '/etc/passwd'\n"
+		"    tf.addfile(hl)\n"
+		"  elif mode == 'hardlink_sym':\n"
 		"    ti = tarfile.TarInfo('a'); ti.size = 1; tf.addfile(ti, io.BytesIO(b'x'))\n"
-		"    hl = tarfile.TarInfo('b'); hl.type = tarfile.LNKTYPE; hl.linkname = 'a'\n"
+		"    sy = tarfile.TarInfo('s'); sy.type = tarfile.SYMTYPE; sy.linkname = 'a'; tf.addfile(sy)\n"
+		"    hl = tarfile.TarInfo('b'); hl.type = tarfile.LNKTYPE; hl.linkname = 's'\n"
 		"    tf.addfile(hl)\n"
 		"  elif mode == 'dup':\n"
 		"    ti = tarfile.TarInfo('a.txt'); ti.size = 1; tf.addfile(ti, io.BytesIO(b'x'))\n"
@@ -860,13 +1397,33 @@ int main(void)
 		"    ti = tarfile.TarInfo('a -> safe'); ti.type = tarfile.SYMTYPE; ti.linkname = '../../etc/passwd'\n"
 		"    tf.addfile(ti)\n";
 
-	const char *modes[] = {"traversal", "abs", "symlink", "hardlink", "dup", "arrow"};
-	for (size_t i = 0; i < 6; i++) {
+	const char *modes[] = {"traversal", "abs", "symlink", "hardlink_missing",
+	                       "hardlink_trav", "hardlink_abs", "hardlink_sym", "dup", "arrow"};
+	for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
 		snprintf(cmd_buf, sizeof(cmd_buf), "python3 -c \"%s\" '%s' '%s'", py_bad_tar, bad_tgz, modes[i]);
 		char *mk_bad[] = {"sh", "-c", cmd_buf, NULL};
 		assert(run_process(mk_bad) == 0);
 		assert(archive_validate_and_extract(bad_tgz, ext_tmp) == RICE_ERR_SOURCE);
 	}
+
+	/* Safe tar.xz with ..folder, ..data, and intra-archive hardlink (bash-completion layout) */
+	char *bc_txz = path_join(root, "bc-like.tar.xz");
+	char *bc_ext = path_join(root, "bc_ext");
+	assert(mkdir_p(bc_ext) == 0);
+	snprintf(cmd_buf, sizeof(cmd_buf),
+	         "python3 -c \"import tarfile,io,sys; tf=tarfile.open(sys.argv[1],'w:xz'); "
+	         "d=tarfile.TarInfo('pkg/dotdot/..folder'); d.type=tarfile.DIRTYPE; tf.addfile(d); "
+	         "f=tarfile.TarInfo('pkg/dotdot/..data'); f.size=2; tf.addfile(f,io.BytesIO(b'ok')); "
+	         "h=tarfile.TarInfo('pkg/dotdot/..2016_02_01'); h.type=tarfile.LNKTYPE; h.linkname='pkg/dotdot/..data'; tf.addfile(h); "
+	         "tf.close()\" '%s'",
+	         bc_txz);
+	assert(run_process((char *[]){"sh", "-c", cmd_buf, NULL}) == 0);
+	assert(archive_validate_and_extract(bc_txz, bc_ext) == RICE_OK);
+	char *hl_out = path_join(bc_ext, "pkg/dotdot/..2016_02_01");
+	assert(file_exists(hl_out) == 1);
+	free(hl_out);
+	free(bc_ext);
+	free(bc_txz);
 
 	/* Bad zip with .. traversal and duplicate entry */
 	char *bad_zip = path_join(root, "bad.zip");
@@ -904,7 +1461,8 @@ int main(void)
 	char *batch_notty[] = {"sh", "-c", cmd_buf, NULL};
 	assert(run_process(batch_notty) == 0);
 	char *batch_f1 = path_join(batch_dst, "hello.txt");
-	assert(file_exists(batch_f1) == 0);
+	assert(file_exists(batch_f1) == 1);
+	unlink(batch_f1);
 	free(batch_f1);
 
 	/* Git repository subpath pointing to a symlink is rejected */
@@ -1076,6 +1634,10 @@ int main(void)
 	test_install_fetch_strategies();
 	test_zip_install_behavior();
 	test_install_edit();
+	test_install_download_cache();
+	test_tar_archive_default_dest_and_edit_rollback();
+	test_install_privileged_destinations();
+	test_install_batch_eof_mode();
 	printf("test_install: all tests passed\n");
 	return 0;
 }

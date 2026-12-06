@@ -241,6 +241,72 @@ int main(void)
 	free(bak1);
 	free(bak0);
 
+	/* rice clean: summary, confirmation, -f, and strict scope */
+	char cdir[64];
+	snprintf(cdir, sizeof(cdir), "/tmp/rice-%lu", (unsigned long)getuid());
+	assert(mkdir_p(cdir) == 0);
+	char *tmp_rice = path_join(cdir, "rice-clean-test.tar.gz");
+	char *tmp_unrel = path_join(cdir, "unrelated-clean-keep.txt");
+	write_text(tmp_rice, "0123456789abcdef");
+	write_text(tmp_unrel, "keep-tmp\n");
+
+	char *mbak0 = path_join(home2, ".bashrc.bak");
+	char *mbak1 = path_join(home2, ".bashrc.bak.1");
+	char *user_bak = path_join(home2, "notes.txt.bak");
+	write_text(mbak0, "managed-bak-0\n");
+	write_text(mbak1, "managed-bak-1\n");
+	write_text(user_bak, "user-bak-keep\n");
+
+	/* Create a git stash in home2 to verify rice clean preserves stashes */
+	write_text(bashrc2, "stashed-local\n");
+	assert(run_process((char *[]){"git", "--git-dir", rice2, "--work-tree", home2,
+	                               "-c", "core.bare=false", "stash", "push", "-m", "clean-keep-stash", NULL}) == 0);
+
+	/* Declined & EOF preserve all files */
+	char *cl_argv[] = {"./rice", "clean", NULL};
+	assert(run_with_stdin(cl_argv, "n\n") != RICE_OK);
+	assert(run_with_stdin(cl_argv, NULL) != RICE_OK);
+	assert(file_exists(tmp_rice) == 1 && file_exists(mbak0) == 1 && file_exists(mbak1) == 1);
+
+	/* Accepted removes only rice temp files and managed backups */
+	assert(run_with_stdin(cl_argv, "y\n") == RICE_OK);
+	assert(file_exists(tmp_rice) == 0 && file_exists(mbak0) == 0 && file_exists(mbak1) == 0);
+	assert(file_exists(tmp_unrel) == 1 && file_exists(user_bak) == 1);
+
+	char *st_out = NULL;
+	assert(run_process_capture((char *[]){"git", "--git-dir", rice2, "--work-tree", home2,
+	                                       "-c", "core.bare=false", "stash", "list", NULL}, &st_out) == 0);
+	assert(st_out && strstr(st_out, "clean-keep-stash") != NULL);
+	free(st_out);
+
+	/* rice clean -f skips confirmation and displays paths (with ~ for $HOME) */
+	write_text(tmp_rice, "more-bytes");
+	write_text(mbak0, "managed-f\n");
+	char *clf_argv[] = {"./rice", "clean", "-f", NULL};
+	char *clf_out = NULL;
+	assert(run_process_capture(clf_argv, &clf_out) == RICE_OK);
+	assert(clf_out && strstr(clf_out, "Temporary downloads: 1 file") != NULL);
+	assert(strstr(clf_out, tmp_rice) != NULL);
+	assert(strstr(clf_out, "Managed backups:     1 file") != NULL);
+	assert(strstr(clf_out, "~/.bashrc.bak") != NULL);
+	free(clf_out);
+	assert(file_exists(tmp_rice) == 0 && file_exists(mbak0) == 0);
+	assert(file_exists(tmp_unrel) == 1 && file_exists(user_bak) == 1);
+
+	/* Nothing to clean succeeds */
+	char *cl_out = NULL;
+	assert(run_process_capture(cl_argv, &cl_out) == RICE_OK);
+	assert(cl_out && strstr(cl_out, "Nothing to clean") != NULL);
+	free(cl_out);
+
+	unlink(tmp_unrel);
+	unlink(user_bak);
+	free(user_bak);
+	free(mbak1);
+	free(mbak0);
+	free(tmp_unrel);
+	free(tmp_rice);
+
 	/* Doctor succeeds and reports tools (including sha256sum) + branch */
 	char *doc_out = NULL;
 	char *doc_argv[] = {"./rice", "doctor", NULL};
@@ -258,6 +324,18 @@ int main(void)
 	if (saved_path) {
 		setenv("PATH", saved_path, 1);
 		free(saved_path);
+	}
+
+	/* Declining conflict in rice restore still restores non-conflicting missing files and returns RICE_ERR_CANCEL */
+	{
+		write_text(bashrc2, "keep-local-edit\n");
+		unlink(utf8_2);
+		assert(file_exists(utf8_2) == 0);
+		char *decl_argv[] = {"sh", "-c", "printf 'n\\n' | ./rice restore", NULL};
+		assert(run_process(decl_argv) == RICE_ERR_CANCEL);
+		read_text(bashrc2, buf, sizeof(buf));
+		assert(strcmp(buf, "keep-local-edit\n") == 0);
+		assert(file_exists(utf8_2) == 1);
 	}
 
 	free(utf8_2);

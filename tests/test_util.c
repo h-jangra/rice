@@ -193,6 +193,12 @@ static void test_cli_binary(void)
 	assert(out && strcmp(out, "rice " RICE_VERSION "\n") == 0);
 	free(out);
 
+	out = NULL;
+	char *v_argv[] = {"./rice", "-v", NULL};
+	assert(run_process_capture(v_argv, &out) == 0);
+	assert(out && strcmp(out, "rice " RICE_VERSION "\n") == 0);
+	free(out);
+
 	char *help_argv[] = {"./rice", "help", NULL};
 	assert(run_process_capture(help_argv, &out) == 0);
 	assert(out && strstr(out, "USAGE") != NULL);

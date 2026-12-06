@@ -61,30 +61,18 @@ static int compute_sha256(const char *path, char hex_out[65])
 	return RICE_OK;
 }
 
-static int is_elf_file(const char *path, int *is_appimage)
+static int is_elf_file(const char *path)
 {
-	if (is_appimage)
-		*is_appimage = 0;
-
 	int fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return 0;
-	unsigned char hdr[16] = {0};
+	unsigned char hdr[4] = {0};
 	ssize_t n = read(fd, hdr, sizeof(hdr));
 	close(fd);
 	if (n < 4)
 		return 0;
 
-	if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F')
-		return 0;
-
-	if (is_appimage) {
-		size_t plen = strlen(path);
-		if ((n >= 11 && hdr[8] == 'A' && hdr[9] == 'I' && hdr[10] == 0x02) ||
-		    (plen > 9 && strcmp(path + plen - 9, ".AppImage") == 0))
-			*is_appimage = 1;
-	}
-	return 1;
+	return hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F';
 }
 
 static char *derive_bin_name(const char *source)
@@ -372,7 +360,7 @@ static int find_single_elf_recursive(const char *dir, char **found_out, int *cou
 		if (lstat(child, &st) == 0) {
 			if (S_ISDIR(st.st_mode)) {
 				find_single_elf_recursive(child, found_out, count);
-			} else if (S_ISREG(st.st_mode) && is_elf_file(child, NULL)) {
+			} else if (S_ISREG(st.st_mode) && is_elf_file(child)) {
 				(*count)++;
 				if (*count == 1)
 					*found_out = rice_strdup(child);
@@ -408,7 +396,7 @@ static char *plan_extra_dest(const char *local_dir, const char *rel_dir, const c
 		sec = name[len - 1];
 		stem_len = len - 2;
 	}
-	if (sec && stem_len > 0 && strstr(name, ".so.") == NULL && !is_elf_file(full_path, NULL)) {
+	if (sec && stem_len > 0 && strstr(name, ".so.") == NULL && !is_elf_file(full_path)) {
 		char *sub = malloc(sizeof("share/man/manX/") + len);
 		if (!sub)
 			return NULL;
@@ -823,39 +811,43 @@ static void prune_empty_parents(const char *file_path, const char *local_root)
 	free(cur);
 }
 
-static int cmd_bin_remove(const char *name)
+struct bin_remove_target {
+	const char *name;
+	char *mpath;
+	struct manifest_entry *entries;
+	size_t n_entries;
+};
+
+static int load_bin_manifest(const char *bins, const char *local, const char *name,
+                             char **mpath_out, struct manifest_entry **entries_out,
+                             size_t *n_entries_out)
 {
+	*mpath_out = NULL;
+	*entries_out = NULL;
+	*n_entries_out = 0;
+
 	if (!valid_bin_name(name)) {
 		ui_err("invalid binary name '%s'", name ? name : "");
 		return RICE_ERR_ARGS;
 	}
 
-	char *home = NULL, *local = NULL, *bins = NULL;
-	int rc = bin_paths(&home, &local, &bins);
-	if (rc != RICE_OK)
-		return rc;
-
 	size_t fn_len = strlen(name) + strlen(".manifest") + 1;
 	char *fn = malloc(fn_len);
-	if (!fn) {
-		rc = RICE_ERR_GENERAL;
-		goto out;
-	}
+	if (!fn)
+		return RICE_ERR_GENERAL;
 	snprintf(fn, fn_len, "%s.manifest", name);
 	char *mpath = path_join(bins, fn);
 	free(fn);
 	if (!mpath || !file_exists(mpath)) {
 		ui_err("no manifest found for '%s'", name);
 		free(mpath);
-		rc = RICE_ERR_SOURCE;
-		goto out;
+		return RICE_ERR_SOURCE;
 	}
 
 	FILE *f = fopen(mpath, "r");
 	if (!f) {
 		free(mpath);
-		rc = RICE_ERR_FS;
-		goto out;
+		return RICE_ERR_FS;
 	}
 
 	int version_ok = 0, name_ok = 0;
@@ -936,50 +928,132 @@ static int cmd_bin_remove(const char *name)
 
 	if (parse_err || !version_ok || !name_ok) {
 		ui_err("invalid or corrupted manifest '%s'", mpath);
-		rc = RICE_ERR_SOURCE;
-		goto free_entries;
+		for (size_t i = 0; i < n_entries; i++)
+			free(entries[i].path);
+		free(entries);
+		free(mpath);
+		return RICE_ERR_SOURCE;
 	}
 
-	for (size_t i = 0; i < n_entries; i++) {
-		const char *p = entries[i].path;
-		struct stat st;
-		if (lstat(p, &st) != 0) {
-			if (errno != ENOENT)
-				ui_warn("cannot stat '%s'", p);
-			continue;
+	*mpath_out = mpath;
+	*entries_out = entries;
+	*n_entries_out = n_entries;
+	return RICE_OK;
+}
+
+static int cmd_bin_remove(int argc, char **argv)
+{
+	int force = 0;
+	const char **names = calloc((size_t)(argc > 0 ? argc : 1), sizeof(*names));
+	if (!names)
+		return RICE_ERR_GENERAL;
+
+	size_t n_names = 0;
+	for (int i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--force") == 0) {
+			force = 1;
+		} else if (argv[i][0] == '-') {
+			ui_err("unknown option '%s'", argv[i]);
+			free(names);
+			return RICE_ERR_ARGS;
+		} else {
+			int dup = 0;
+			for (size_t j = 0; j < n_names; j++) {
+				if (strcmp(names[j], argv[i]) == 0) {
+					dup = 1;
+					break;
+				}
+			}
+			if (!dup)
+				names[n_names++] = argv[i];
 		}
-		if (!S_ISREG(st.st_mode)) {
-			ui_warn("preserving non-regular file '%s'", p);
-			continue;
+	}
+
+	if (n_names == 0) {
+		free(names);
+		return ui_err_usage("rice bin remove [-f] <name...>");
+	}
+
+	char *home = NULL, *local = NULL, *bins = NULL;
+	int rc = bin_paths(&home, &local, &bins);
+	if (rc != RICE_OK) {
+		free(names);
+		return rc;
+	}
+
+	struct bin_remove_target *targets = calloc(n_names, sizeof(*targets));
+	if (!targets) {
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	/* Validate all requested binaries and manifests before deleting anything */
+	size_t n_targets = 0;
+	for (size_t i = 0; i < n_names; i++) {
+		targets[i].name = names[i];
+		rc = load_bin_manifest(bins, local, names[i],
+		                       &targets[i].mpath, &targets[i].entries, &targets[i].n_entries);
+		if (rc != RICE_OK)
+			goto free_targets;
+		n_targets++;
+	}
+
+	ui_info("Binaries to remove:");
+	for (size_t i = 0; i < n_targets; i++)
+		printf("  %s\n", targets[i].name);
+
+	if (!force && !ui_confirm("Remove these binaries?")) {
+		rc = RICE_ERR_CANCEL;
+		goto free_targets;
+	}
+
+	for (size_t t = 0; t < n_targets; t++) {
+		for (size_t i = 0; i < targets[t].n_entries; i++) {
+			const char *p = targets[t].entries[i].path;
+			struct stat st;
+			if (lstat(p, &st) != 0) {
+				if (errno != ENOENT)
+					ui_warn("cannot stat '%s'", p);
+				continue;
+			}
+			if (!S_ISREG(st.st_mode)) {
+				ui_warn("preserving non-regular file '%s'", p);
+				continue;
+			}
+			if ((unsigned long long)st.st_size != targets[t].entries[i].size) {
+				ui_warn("preserving modified file '%s' (size changed)", p);
+				continue;
+			}
+			char hex[65];
+			if (compute_sha256(p, hex) != RICE_OK || strcmp(hex, targets[t].entries[i].sha256) != 0) {
+				ui_warn("preserving modified file '%s' (checksum changed)", p);
+				continue;
+			}
+			if (unlink(p) != 0) {
+				ui_err("failed to remove '%s': %s", p, strerror(errno));
+				rc = RICE_ERR_FS;
+				goto free_targets;
+			}
+			prune_empty_parents(p, local);
 		}
-		if ((unsigned long long)st.st_size != entries[i].size) {
-			ui_warn("preserving modified file '%s' (size changed)", p);
-			continue;
-		}
-		char hex[65];
-		if (compute_sha256(p, hex) != RICE_OK || strcmp(hex, entries[i].sha256) != 0) {
-			ui_warn("preserving modified file '%s' (checksum changed)", p);
-			continue;
-		}
-		if (unlink(p) != 0) {
-			ui_err("failed to remove '%s': %s", p, strerror(errno));
+
+		if (unlink(targets[t].mpath) != 0) {
 			rc = RICE_ERR_FS;
-			goto free_entries;
+			goto free_targets;
 		}
-		prune_empty_parents(p, local);
+		ui_ok("Removed %s", targets[t].name);
 	}
 
-	if (unlink(mpath) != 0)
-		rc = RICE_ERR_FS;
-	else
-		ui_ok("Removed %s", name);
-
-free_entries:
-	for (size_t i = 0; i < n_entries; i++)
-		free(entries[i].path);
-	free(entries);
-	free(mpath);
+free_targets:
+	for (size_t t = 0; t < n_targets; t++) {
+		for (size_t i = 0; i < targets[t].n_entries; i++)
+			free(targets[t].entries[i].path);
+		free(targets[t].entries);
+		free(targets[t].mpath);
+	}
+	free(targets);
 out:
+	free(names);
 	free(home);
 	free(local);
 	free(bins);
@@ -1113,6 +1187,14 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 		gh_repo = rice_strdup(source);
 	}
 
+	if (strpbrk(source, "\r\n") != NULL || (resolved_tag && strpbrk(resolved_tag, "\r\n") != NULL)) {
+		ui_err("invalid newline in source or tag");
+		free(gh_repo);
+		free(url_tag);
+		rc = RICE_ERR_ARGS;
+		goto cleanup;
+	}
+
 	if (file_exists(source)) {
 		struct stat st;
 		if (lstat(source, &st) != 0) {
@@ -1121,11 +1203,28 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 			ui_err("'%s' is a directory; expected a binary file or archive", source);
 			rc = RICE_ERR_ARGS;
 		} else {
-			local_file = path_normalize(source);
-			if (!local_file)
-				rc = RICE_ERR_FS;
+			if (!bin_name)
+				bin_name = derive_bin_name(source);
+			if (!valid_bin_name(bin_name)) {
+				ui_err("invalid binary name");
+				rc = RICE_ERR_ARGS;
+			} else {
+				local_file = path_normalize(source);
+				if (!local_file)
+					rc = RICE_ERR_FS;
+			}
 		}
-	} else if (gh_repo) {
+	} else if (gh_repo || strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0) {
+		if (!bin_name)
+			bin_name = derive_bin_name(source);
+		if (!valid_bin_name(bin_name)) {
+			ui_err("invalid binary name");
+			free(gh_repo);
+			free(url_tag);
+			rc = RICE_ERR_ARGS;
+			goto cleanup;
+		}
+		if (gh_repo) {
 		struct utsname uts;
 		const char *arch = (uname(&uts) == 0) ? uts.machine : "x86_64";
 		const char *effective_tag = resolved_tag ? resolved_tag : url_tag;
@@ -1193,10 +1292,11 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 			}
 		}
 		free(json_path);
-	} else if (strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0) {
-		const char *b = path_basename(source);
-		local_file = path_join(tmpdir, (b && b[0]) ? b : "download");
-		rc = local_file ? download_file(source, local_file) : RICE_ERR_GENERAL;
+		} else {
+			const char *b = path_basename(source);
+			local_file = path_join(tmpdir, (b && b[0]) ? b : "download");
+			rc = local_file ? download_file(source, local_file) : RICE_ERR_GENERAL;
+		}
 	} else {
 		ui_err("invalid binary source '%s'", source);
 		rc = RICE_ERR_SOURCE;
@@ -1206,19 +1306,6 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 
 	if (rc != RICE_OK || !local_file)
 		goto cleanup;
-
-	if (!bin_name)
-		bin_name = derive_bin_name(source);
-	if (!valid_bin_name(bin_name)) {
-		ui_err("invalid binary name");
-		rc = RICE_ERR_ARGS;
-		goto cleanup;
-	}
-	if (strpbrk(source, "\r\n") != NULL || (resolved_tag && strpbrk(resolved_tag, "\r\n") != NULL)) {
-		ui_err("invalid newline in source or tag");
-		rc = RICE_ERR_ARGS;
-		goto cleanup;
-	}
 
 	struct planned_file *plan = NULL;
 	size_t n_plan = 0, cap_plan = 0;
@@ -1236,13 +1323,11 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 		}
 		free(extract_dir);
 	} else {
-		int is_ai = 0;
-		if (!is_elf_file(local_file, &is_ai)) {
+		if (!is_elf_file(local_file)) {
 			ui_err("'%s' is not a Linux ELF executable, AppImage, or supported archive",
 			       local_file);
 			rc = RICE_ERR_SOURCE;
 		} else {
-			(void)is_ai;
 			char *bin_dir = path_join(local, "bin");
 			char *dst = bin_dir ? path_join(bin_dir, bin_name) : NULL;
 			if (!dst || add_plan(&plan, &n_plan, &cap_plan, local_file, dst, 1) != 0)
@@ -1334,10 +1419,13 @@ int cmd_bin(int argc, char **argv)
 	if (argc < 1)
 		return ui_err_usage("rice bin <source|list|remove> ...");
 
-	if (strcmp(argv[0], "list") == 0 && argc == 1)
+	if (strcmp(argv[0], "list") == 0 || strcmp(argv[0], "ls") == 0) {
+		if (argc != 1)
+			return ui_err_usage("rice bin list");
 		return cmd_bin_list();
-	if (strcmp(argv[0], "remove") == 0 && argc == 2)
-		return cmd_bin_remove(argv[1]);
+	}
+	if (strcmp(argv[0], "remove") == 0 || strcmp(argv[0], "rm") == 0)
+		return cmd_bin_remove(argc - 1, argv + 1);
 
 	const char *source = NULL;
 	const char *pos_name = NULL;

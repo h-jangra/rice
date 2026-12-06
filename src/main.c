@@ -42,6 +42,7 @@ static const struct {
 	{"br", "branches", cmd_branches},
 	{"rs", "restore", cmd_restore},
 	{"doctor", "doctor", cmd_doctor},
+	{"clean", "clean", cmd_clean},
 	{"i", "install", cmd_install},
 	{"bin", "bin", cmd_bin},
 	{NULL, NULL, NULL}
@@ -59,7 +60,7 @@ int main(int argc, char **argv)
 		return cmd_help(argc - 2, argv + 2, 1);
 	if (strcmp(cmd, "-h") == 0)
 		return cmd_help(argc - 2, argv + 2, 0);
-	if (strcmp(cmd, "version") == 0 || strcmp(cmd, "-V") == 0 || strcmp(cmd, "--version") == 0) {
+	if (strcmp(cmd, "version") == 0 || strcmp(cmd, "-v") == 0 || strcmp(cmd, "--version") == 0) {
 		for (int a = 2; a < argc; a++) {
 			if (strcmp(argv[a], "-h") == 0 || strcmp(argv[a], "--help") == 0)
 				return ui_print_cmd_help("version");

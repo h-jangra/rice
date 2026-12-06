@@ -53,7 +53,7 @@ int main(void)
 	free(list_out);
 
 	/* 4. rice bin remove myrice */
-	char *rm_argv[] = {"./rice", "bin", "remove", "myrice", NULL};
+	char *rm_argv[] = {"./rice", "bin", "remove", "-f", "myrice", NULL};
 	assert(run_process(rm_argv) == RICE_OK);
 	assert(file_exists(myrice) == 0);
 	assert(file_exists(manifest) == 0);
@@ -87,7 +87,7 @@ int main(void)
 
 	/* Modify dst_exe; bin remove must preserve dst_exe and remove dst_thm */
 	write_text(dst_exe, "user-replaced-binary\n");
-	char *rm_mist[] = {"./rice", "bin", "remove", "mist", NULL};
+	char *rm_mist[] = {"./rice", "bin", "remove", "--force", "mist", NULL};
 	assert(run_process(rm_mist) == RICE_OK);
 	assert(file_exists(dst_exe) == 1);
 	assert(file_exists(dst_thm) == 0);
@@ -305,6 +305,23 @@ int main(void)
 		char *bu_argv[] = {"./rice", "bin", "https://github.com/user/badurltool/releases/tag/v1.0", NULL};
 		assert(run_process(bu_argv) == RICE_ERR_SOURCE);
 
+		/* Source-only release archive must not be selected as a binary asset */
+		char *src_curl = path_join(mock_bin, "curl");
+		FILE *src_f = fopen(src_curl, "w");
+		assert(src_f != NULL);
+		fprintf(src_f,
+		        "#!/bin/sh\n"
+		        "out=''\n"
+		        "while [ $# -gt 0 ]; do\n"
+		        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+		        "  shift\n"
+		        "done\n"
+		        "printf '{\"tag_name\":\"2.19.0\",\"assets\":[{\"name\":\"bash-completion-2.19.0.tar.xz\",\"browser_download_url\":\"https://example.com/bash-completion-2.19.0.tar.xz\"}]}' > \"$out\"\n");
+		fclose(src_f);
+		free(src_curl);
+		char *sr_argv[] = {"./rice", "bin", "scop/bash-completion", NULL};
+		assert(run_process(sr_argv) == RICE_ERR_SOURCE);
+
 		if (saved_p2) {
 			setenv("PATH", saved_p2, 1);
 			free(saved_p2);
@@ -372,7 +389,7 @@ int main(void)
 		assert(strstr(mbuf, "tag=v1\n") != NULL);
 
 		/* Original v1 checksums still verify cleanly on remove */
-		assert(run_process((char *[]){"./rice", "bin", "remove", "upgtool", NULL}) == RICE_OK);
+		assert(run_process((char *[]){"./rice", "bin", "remove", "-f", "upgtool", NULL}) == RICE_OK);
 		assert(file_exists(inst_exe) == 0 && file_exists(inst_dat) == 0 && file_exists(inst_man) == 0);
 
 		free(inst_man);
@@ -432,7 +449,7 @@ int main(void)
 		assert(file_exists(i_cz) == 1);
 		assert(file_exists(i_cf) == 1);
 
-		assert(run_process((char *[]){"./rice", "bin", "remove", "fltool", NULL}) == RICE_OK);
+		assert(run_process((char *[]){"./rice", "bin", "remove", "-f", "fltool", NULL}) == RICE_OK);
 		assert(file_exists(i_exe) == 0);
 		assert(file_exists(i_m1) == 0);
 		assert(file_exists(i_cb) == 0);
@@ -458,6 +475,114 @@ int main(void)
 	free(s_share);
 	free(s_bin);
 	free(stage);
+	/* 14. Multi-binary remove, confirmation, shell-expanded args, and pre-delete validation */
+	{
+		char *ex1 = path_join(fake_home, "rice1_src");
+		char *ex2 = path_join(fake_home, "rice2_src");
+		assert(copy_file("./rice", ex1) == 0 && chmod(ex1, 0755) == 0);
+		assert(copy_file("./rice", ex2) == 0 && chmod(ex2, 0755) == 0);
+
+		char mcmd[2048];
+		snprintf(mcmd, sizeof(mcmd), "printf 'y\\n' | ./rice bin '%s' ricea --tag v1.0", ex1);
+		assert(run_process((char *[]){"sh", "-c", mcmd, NULL}) == RICE_OK);
+		snprintf(mcmd, sizeof(mcmd), "printf 'y\\n' | ./rice bin '%s' riceb --tag v2.0", ex2);
+		assert(run_process((char *[]){"sh", "-c", mcmd, NULL}) == RICE_OK);
+
+		/* rice bin list shows both with name, version, and source */
+		char *bl_out = NULL;
+		assert(run_process_capture((char *[]){"./rice", "bin", "list", NULL}, &bl_out) == RICE_OK);
+		assert(bl_out && strstr(bl_out, "ricea") && strstr(bl_out, "v1.0") &&
+		       strstr(bl_out, "riceb") && strstr(bl_out, "v2.0"));
+		free(bl_out);
+
+		/* Unmanaged binary in ~/.local/bin is never removed */
+		char *unmanaged = path_join(fake_home, ".local/bin/unmanaged");
+		FILE *uf = fopen(unmanaged, "w");
+		assert(uf != NULL);
+		fputs("keep\n", uf);
+		fclose(uf);
+		assert(run_process((char *[]){"./rice", "bin", "remove", "-f", "unmanaged", NULL}) == RICE_ERR_SOURCE);
+		assert(file_exists(unmanaged) == 1);
+
+		/* Partial invalid name aborts before deleting any valid binary */
+		assert(run_process((char *[]){"./rice", "bin", "remove", "-f", "ricea", "no_such_bin", NULL}) == RICE_ERR_SOURCE);
+		char *bin_a = path_join(fake_home, ".local/bin/ricea");
+		char *bin_b = path_join(fake_home, ".local/bin/riceb");
+		assert(file_exists(bin_a) == 1 && file_exists(bin_b) == 1);
+
+		/* Declined confirmation and EOF preserve both */
+		snprintf(mcmd, sizeof(mcmd), "printf 'n\\n' | ./rice bin remove ricea riceb");
+		assert(run_process((char *[]){"sh", "-c", mcmd, NULL}) == RICE_ERR_CANCEL);
+		assert(run_process((char *[]){"sh", "-c", "./rice bin remove ricea < /dev/null", NULL}) == RICE_ERR_CANCEL);
+		assert(file_exists(bin_a) == 1 && file_exists(bin_b) == 1);
+
+		/* Accepted confirmation removes multiple binaries (simulating shell-expanded rice*) */
+		snprintf(mcmd, sizeof(mcmd), "printf 'y\\n' | ./rice bin remove ricea riceb");
+		assert(run_process((char *[]){"sh", "-c", mcmd, NULL}) == RICE_OK);
+		assert(file_exists(bin_a) == 0 && file_exists(bin_b) == 0);
+
+		unlink(unmanaged);
+		free(unmanaged);
+		free(bin_b);
+		free(bin_a);
+		free(ex2);
+		free(ex1);
+	}
+
+	/* 15. rice bin ls and rice bin rm aliases */
+	{
+		char alias_cmd[256];
+		snprintf(alias_cmd, sizeof(alias_cmd), "printf 'y\\n' | ./rice bin ./rice aliasbin --tag v1.0");
+		assert(run_process((char *[]){"sh", "-c", alias_cmd, NULL}) == RICE_OK);
+
+		char *ls_out = NULL;
+		assert(run_process_capture((char *[]){"./rice", "bin", "ls", NULL}, &ls_out) == RICE_OK);
+		assert(ls_out && strstr(ls_out, "aliasbin") != NULL);
+		free(ls_out);
+
+		assert(run_process((char *[]){"./rice", "bin", "ls", "extra", NULL}) == RICE_ERR_ARGS);
+
+		char *alias_path = path_join(fake_home, ".local/bin/aliasbin");
+		assert(file_exists(alias_path) == 1);
+		assert(run_process((char *[]){"./rice", "bin", "rm", "-f", "aliasbin", NULL}) == RICE_OK);
+		assert(file_exists(alias_path) == 0);
+		free(alias_path);
+	}
+
+	/* 16. Trailing-slash URL or shorthand rejects empty derived name before downloading */
+	{
+		char pre_tmpl[] = "/tmp/rice-bin-pre-XXXXXX";
+		char *pre_dir = mkdtemp(pre_tmpl);
+		assert(pre_dir != NULL);
+		char *fake_curl = path_join(pre_dir, "curl");
+		char *curl_log = path_join(pre_dir, "curl.log");
+		char script[512];
+		snprintf(script, sizeof(script), "#!/bin/sh\necho \"$*\" >> '%s'\nexit 1\n", curl_log);
+		FILE *cf = fopen(fake_curl, "w");
+		assert(cf != NULL);
+		fputs(script, cf);
+		fclose(cf);
+		assert(chmod(fake_curl, 0755) == 0);
+
+		const char *old_path = getenv("PATH");
+		char *saved_path = old_path ? strdup(old_path) : NULL;
+		char new_path[2200];
+		snprintf(new_path, sizeof(new_path), "%s:%s", pre_dir, old_path ? old_path : "");
+		assert(setenv("PATH", new_path, 1) == 0);
+
+		assert(run_process((char *[]){"./rice", "bin", "https://example.com/tool/", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "bin", "owner/repo/", NULL}) == RICE_ERR_ARGS);
+		assert(file_exists(curl_log) == 0);
+
+		if (saved_path) {
+			setenv("PATH", saved_path, 1);
+			free(saved_path);
+		}
+		free(curl_log);
+		free(fake_curl);
+		rm_rf(pre_dir);
+	}
+
 	rm_rf(fake_home);
 	printf("test_bin: all tests passed\n");
 	return 0;

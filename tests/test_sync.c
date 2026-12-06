@@ -925,6 +925,63 @@ int main(void)
 	test_legacy_migration_and_nondestructive_sync();
 	test_subdir_cwd_migration_and_status();
 	test_pull_autostash();
+	/* Pull from a non-origin tracking remote ('upstream') without any 'origin' remote */
+	{
+		char up_tmpl[] = "/tmp/rice-up-rem-XXXXXX";
+		char *up_root = mkdtemp(up_tmpl);
+		assert(up_root != NULL);
+		char *up_rem = path_join(up_root, "rem.git");
+		char *up_seed = path_join(up_root, "seed");
+		char *up_home = path_join(up_root, "home");
+		assert(mkdir_p(up_rem) == 0 && mkdir_p(up_seed) == 0 && mkdir_p(up_home) == 0);
+
+		assert(run_process((char *[]){"git", "init", "--bare", up_rem, NULL}) == 0);
+		assert(run_process((char *[]){"git", "init", up_seed, NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "config", "user.name", "T", NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "config", "user.email", "t@e", NULL}) == 0);
+		char *s_rc = path_join(up_seed, ".bashrc");
+		write_text(s_rc, "v1\n");
+		assert(run_process((char *[]){"git", "-C", up_seed, "add", ".bashrc", NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "commit", "-m", "v1", NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "branch", "-M", "main", NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "remote", "add", "upstream", up_rem, NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "push", "-u", "upstream", "main", NULL}) == 0);
+
+		assert(setenv("HOME", up_home, 1) == 0);
+		assert(run_process((char *[]){"./rice", "init", NULL}) == RICE_OK);
+		char *up_rice = path_join(up_home, ".rice");
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "remote", "add", "upstream", up_rem, NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "fetch", "upstream", "main", NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "branch", "-f", "main", "upstream/main", NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "config", "branch.main.remote", "upstream", NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "config", "branch.main.merge", "refs/heads/main", NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "symbolic-ref", "HEAD", "refs/heads/main", NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", up_rice, "read-tree", "HEAD", NULL}) == 0);
+		char *h_rc = path_join(up_home, ".bashrc");
+		write_text(h_rc, "v1\n");
+		free(h_rc);
+
+		write_text(s_rc, "v2\n");
+		assert(run_process((char *[]){"git", "-C", up_seed, "add", ".bashrc", NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "commit", "-m", "v2", NULL}) == 0);
+		assert(run_process((char *[]){"git", "-C", up_seed, "push", "upstream", "main", NULL}) == 0);
+
+		assert(run_process((char *[]){"./rice", "pull", NULL}) == RICE_OK);
+		char *seed_oid = NULL, *home_oid = NULL;
+		assert(run_process_capture((char *[]){"git", "-C", up_seed, "rev-parse", "HEAD", NULL}, &seed_oid) == 0);
+		assert(run_process_capture((char *[]){"git", "--git-dir", up_rice, "rev-parse", "HEAD", NULL}, &home_oid) == 0);
+		assert(seed_oid && home_oid && strcmp(seed_oid, home_oid) == 0);
+
+		free(seed_oid);
+		free(home_oid);
+		free(up_rice);
+		free(s_rc);
+		free(up_home);
+		free(up_seed);
+		free(up_rem);
+		rm_rf_test(up_root);
+	}
+
 	printf("test_sync: all tests passed\n");
 	return 0;
 }

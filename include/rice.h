@@ -68,6 +68,7 @@ int cmd_switch(int argc, char **argv);
 int cmd_branches(int argc, char **argv);
 int cmd_restore(int argc, char **argv);
 int cmd_doctor(int argc, char **argv);
+int cmd_clean(int argc, char **argv);
 int repo_install_package(const char *name);
 
 /* File installer (src/install.c) */

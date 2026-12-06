@@ -60,10 +60,13 @@ complete -c rice -f -n '__fish_seen_subcommand_from help' -a 'help' -d 'Show hel
 complete -c rice -f -n '__fish_seen_subcommand_from help' -a 'version' -d 'Show version'
 
 # bin subcommands and options
-complete -c rice -f -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list remove' -a 'list' -d 'List installed binaries'
-complete -c rice -f -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list remove' -a 'remove' -d 'Remove an installed binary'
-complete -c rice -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list remove' -l tag -r -d 'Release tag'
-complete -c rice -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list remove' -l name -r -d 'Installed command name'
+complete -c rice -f -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list ls remove rm' -a 'list' -d 'List installed binaries'
+complete -c rice -f -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list ls remove rm' -a 'ls' -d 'Alias for list'
+complete -c rice -f -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list ls remove rm' -a 'remove' -d 'Remove installed binaries'
+complete -c rice -f -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list ls remove rm' -a 'rm' -d 'Alias for remove'
+complete -c rice -f -n '__fish_seen_subcommand_from bin; and __fish_seen_subcommand_from remove rm' -s f -l force -d 'Skip confirmation prompt'
+complete -c rice -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list ls remove rm' -l tag -r -d 'Release tag'
+complete -c rice -n '__fish_seen_subcommand_from bin; and not __fish_seen_subcommand_from list ls remove rm' -l name -r -d 'Installed command name'
 
 # Per-command options
 complete -c rice -f -n '__fish_seen_subcommand_from init' -s h -l help -d 'Show help'

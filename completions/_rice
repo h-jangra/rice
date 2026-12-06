@@ -40,7 +40,7 @@ _rice() {
         gopts=(
             '-h:Show compact help'
             '--help:Show full help'
-            '-V:Show version'
+            '-v:Show version'
             '--version:Show version'
         )
         _describe -t options 'global option' gopts
@@ -57,12 +57,13 @@ _rice() {
         bin)
             if (( CURRENT == 3 )); then
                 local -a bsub
-                bsub=('list:List installed binaries' 'remove:Remove an installed binary')
+                bsub=('list:List installed binaries' 'ls:Alias for list' 'remove:Remove installed binaries' 'rm:Alias for remove')
                 _describe -t subcommands 'bin subcommand' bsub
             fi
             _arguments \
                 '--tag[Release tag]:version:' \
                 '--name[Installed command name]:name:' \
+                '(-f --force)'{-f,--force}'[Skip confirmation prompt]' \
                 '(-h --help)'{-h,--help}'[Show help]' \
                 '*:file:_files'
             ;;

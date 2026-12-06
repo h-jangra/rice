@@ -4,7 +4,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,6 +250,296 @@ static int parse_install_source(const char *input, struct parsed_source *out) {
   return RICE_ERR_SOURCE;
 }
 
+static int parent_dir_of(const char *path, char **out_dir) {
+  const char *slash = strrchr(path, '/');
+  if (!slash) {
+    *out_dir = rice_strdup(".");
+    return *out_dir ? 0 : -1;
+  }
+  size_t len = (size_t)(slash - path);
+  if (len == 0)
+    len = 1;
+  *out_dir = malloc(len + 1);
+  if (!*out_dir)
+    return -1;
+  memcpy(*out_dir, path, len);
+  (*out_dir)[len] = '\0';
+  return 0;
+}
+
+static int path_needs_root(const char *path) {
+  if (!path || path[0] == '\0' || geteuid() == 0)
+    return 0;
+
+  char *cur = rice_strdup(path);
+  if (!cur)
+    return 0;
+  size_t len = strlen(cur);
+  while (len > 1 && cur[len - 1] == '/')
+    cur[--len] = '\0';
+
+  int needs = 0;
+  for (;;) {
+    struct stat st;
+    if (lstat(cur, &st) == 0) {
+      if (S_ISDIR(st.st_mode)) {
+        needs = (access(cur, W_OK | X_OK) != 0 && errno == EACCES);
+      } else {
+        char *parent = NULL;
+        if (parent_dir_of(cur, &parent) == 0) {
+          needs = (access(parent, W_OK | X_OK) != 0 && errno == EACCES);
+          free(parent);
+        }
+      }
+      break;
+    }
+    if (errno == EACCES) {
+      needs = 1;
+      break;
+    }
+    if (errno != ENOENT && errno != ENOTDIR)
+      break;
+
+    if (strcmp(cur, "/") == 0) {
+      needs = (access("/", W_OK | X_OK) != 0 && errno == EACCES);
+      break;
+    }
+    char *slash = strrchr(cur, '/');
+    if (!slash) {
+      needs = (access(".", W_OK | X_OK) != 0 && errno == EACCES);
+      break;
+    }
+    if (slash == cur)
+      cur[1] = '\0';
+    else
+      *slash = '\0';
+  }
+  free(cur);
+  return needs;
+}
+
+struct priv_ctx {
+  int authed;
+};
+
+static int ensure_priv_auth(struct priv_ctx *pctx, const char *dst,
+                            int *needs_priv_out) {
+  int priv = path_needs_root(dst);
+  if (needs_priv_out)
+    *needs_priv_out = priv;
+  if (!priv || pctx->authed)
+    return RICE_OK;
+
+  if (!tool_exists("sudo")) {
+    ui_err("'sudo' is required to install to '%s'", dst);
+    return RICE_ERR_DEP;
+  }
+
+  ui_info("Administrator privileges required for '%s'", dst);
+  if (run_process((char *[]){"sudo", "-v", NULL}) != 0) {
+    ui_err("authentication failed; installation cancelled");
+    return RICE_ERR_CANCEL;
+  }
+  pctx->authed = 1;
+  return RICE_OK;
+}
+
+static int priv_mkdir_p(const char *dir, int priv) {
+  if (!priv)
+    return mkdir_p(dir);
+  char *err_out = NULL;
+  char *argv[] = {"sudo", "mkdir", "-p", "--", (char *)dir, NULL};
+  int rc = run_process_io(argv, NULL, &err_out);
+  if (rc != 0)
+    ui_diag(err_out);
+  free(err_out);
+  return rc == 0 ? 0 : -1;
+}
+
+static int priv_stage_copy_atomic(const char *src, const char *dst, int priv) {
+  if (!priv)
+    return stage_copy_atomic(src, dst);
+
+  char *parent = NULL;
+  if (parent_dir_of(dst, &parent) != 0)
+    return -1;
+
+  char *err_out = NULL;
+  char *argv[] = {
+      "sudo",
+      "sh",
+      "-c",
+      "mkdir -p -- \"$1\" && tmp=$(mktemp \"$1/.rice-tmp-XXXXXX\") && "
+      "{ cp -p -- \"$2\" \"$tmp\" && mv -f -- \"$tmp\" \"$3\" || "
+      "{ rm -f -- \"$tmp\"; exit 1; }; }",
+      "rice-priv-cp",
+      parent,
+      (char *)src,
+      (char *)dst,
+      NULL};
+  int rc = run_process_io(argv, NULL, &err_out);
+  if (rc != 0)
+    ui_diag(err_out);
+  free(err_out);
+  free(parent);
+  return rc == 0 ? 0 : -1;
+}
+
+static int priv_backup_file(const char *dst, char **bak_out, int priv) {
+  *bak_out = NULL;
+  struct stat st;
+  if (lstat(dst, &st) != 0)
+    return (errno == ENOENT) ? 0 : -1;
+
+  char *parent = NULL;
+  if (parent_dir_of(dst, &parent) != 0)
+    return -1;
+
+  if (!priv) {
+    size_t blen = strlen(parent) + strlen("/.rice-bak-XXXXXX") + 1;
+    char *bak = malloc(blen);
+    if (!bak) {
+      free(parent);
+      return -1;
+    }
+    snprintf(bak, blen, "%s/.rice-bak-XXXXXX", parent);
+    free(parent);
+    int fd = mkstemp(bak);
+    if (fd < 0) {
+      free(bak);
+      return -1;
+    }
+    close(fd);
+    if (rename(dst, bak) != 0) {
+      unlink(bak);
+      free(bak);
+      return -1;
+    }
+    *bak_out = bak;
+    return 0;
+  }
+
+  char *out = NULL;
+  char *err_out = NULL;
+  char *argv[] = {
+      "sudo",
+      "sh",
+      "-c",
+      "if [ -e \"$2\" ] || [ -L \"$2\" ]; then "
+      "bak=$(mktemp \"$1/.rice-bak-XXXXXX\") && mv -f -- \"$2\" \"$bak\" && "
+      "printf '%s' \"$bak\"; fi",
+      "rice-priv-bak",
+      parent,
+      (char *)dst,
+      NULL};
+  int rc = run_process_io(argv, &out, &err_out);
+  free(parent);
+  if (rc != 0) {
+    ui_diag(err_out);
+    free(err_out);
+    free(out);
+    return -1;
+  }
+  free(err_out);
+  if (out && out[0] != '\0')
+    *bak_out = out;
+  else
+    free(out);
+  return 0;
+}
+
+static void priv_remove_path(const char *path, int priv) {
+  if (!path)
+    return;
+  if (!priv) {
+    unlink(path);
+    return;
+  }
+  char *argv[] = {"sudo", "rm", "-f", "--", (char *)path, NULL};
+  run_process_io(argv, NULL, NULL);
+}
+
+static void priv_restore_backup(const char *bak, const char *dst, int priv) {
+  if (!bak)
+    return;
+  if (!priv) {
+    rename(bak, dst);
+    return;
+  }
+  char *argv[] = {"sudo", "mv", "-f", "--", (char *)bak, (char *)dst, NULL};
+  run_process_io(argv, NULL, NULL);
+}
+
+struct tx_item {
+  char *dst;
+  char *bak;
+  int priv;
+};
+
+struct tx_log {
+  struct tx_item *items;
+  size_t n;
+  size_t cap;
+};
+
+static int tx_backup_and_copy(struct tx_log *tx, const char *src,
+                              const char *dst, int priv) {
+  if (tx->n == tx->cap) {
+    size_t ncap = tx->cap ? tx->cap * 2 : 16;
+    struct tx_item *grown = realloc(tx->items, ncap * sizeof(*grown));
+    if (!grown)
+      return RICE_ERR_GENERAL;
+    tx->items = grown;
+    tx->cap = ncap;
+  }
+
+  char *bak = NULL;
+  if (priv_backup_file(dst, &bak, priv) != 0)
+    return RICE_ERR_FS;
+
+  if (priv_stage_copy_atomic(src, dst, priv) != 0) {
+    if (bak) {
+      priv_restore_backup(bak, dst, priv);
+      free(bak);
+    }
+    return RICE_ERR_FS;
+  }
+
+  tx->items[tx->n].dst = rice_strdup(dst);
+  tx->items[tx->n].bak = bak;
+  tx->items[tx->n].priv = priv;
+  if (!tx->items[tx->n].dst)
+    return RICE_ERR_GENERAL;
+  tx->n++;
+  return RICE_OK;
+}
+
+static void tx_rollback(struct tx_log *tx) {
+  for (size_t i = tx->n; i > 0; i--) {
+    struct tx_item *it = &tx->items[i - 1];
+    priv_remove_path(it->dst, it->priv);
+    if (it->bak) {
+      priv_restore_backup(it->bak, it->dst, it->priv);
+      free(it->bak);
+    }
+    free(it->dst);
+  }
+  free(tx->items);
+  memset(tx, 0, sizeof(*tx));
+}
+
+static void tx_commit(struct tx_log *tx) {
+  for (size_t i = 0; i < tx->n; i++) {
+    if (tx->items[i].bak) {
+      priv_remove_path(tx->items[i].bak, tx->items[i].priv);
+      free(tx->items[i].bak);
+    }
+    free(tx->items[i].dst);
+  }
+  free(tx->items);
+  memset(tx, 0, sizeof(*tx));
+}
+
 static int confirm_overwrite(const char *dst, int batch_stdin) {
   char prompt[512];
   snprintf(prompt, sizeof(prompt), "Overwrite '%s'?", dst);
@@ -261,7 +553,7 @@ static int confirm_overwrite(const char *dst, int batch_stdin) {
 }
 
 static int install_single_file(const char *src_file, const char *dst_arg,
-                               int batch_stdin) {
+                               const char *dst_name, int batch_stdin) {
   char *norm_dst = path_normalize(dst_arg ? dst_arg : ".");
   if (!norm_dst)
     return RICE_ERR_FS;
@@ -269,7 +561,7 @@ static int install_single_file(const char *src_file, const char *dst_arg,
   struct stat st;
   char *final_dst = NULL;
   if (lstat(norm_dst, &st) == 0 && S_ISDIR(st.st_mode)) {
-    final_dst = path_join(norm_dst, path_basename(src_file));
+    final_dst = path_join(norm_dst, dst_name ? dst_name : path_basename(src_file));
     free(norm_dst);
   } else {
     final_dst = norm_dst;
@@ -285,27 +577,38 @@ static int install_single_file(const char *src_file, const char *dst_arg,
     }
   }
 
-  int rc =
-      (stage_copy_atomic(src_file, final_dst) == 0) ? RICE_OK : RICE_ERR_FS;
-  if (rc == RICE_OK)
-    ui_ok("Installed %s", final_dst);
+  struct priv_ctx pctx = {0};
+  int priv = 0;
+  int rc = ensure_priv_auth(&pctx, final_dst, &priv);
+  if (rc == RICE_OK) {
+    struct tx_log tx = {0};
+    rc = tx_backup_and_copy(&tx, src_file, final_dst, priv);
+    if (rc == RICE_OK) {
+      tx_commit(&tx);
+      ui_ok("Installed %s", final_dst);
+    } else {
+      tx_rollback(&tx);
+    }
+  }
   free(final_dst);
   return rc;
 }
 
 static int install_dir_recursive(const char *src_dir, const char *dst_dir,
                                  int ask_overwrite, int batch_stdin,
+                                 struct priv_ctx *pctx, struct tx_log *tx,
                                  size_t *count) {
   DIR *d = opendir(src_dir);
   if (!d)
     return RICE_ERR_FS;
 
-  if (mkdir_p(dst_dir) != 0) {
+  int dir_priv = 0;
+  int rc = ensure_priv_auth(pctx, dst_dir, &dir_priv);
+  if (rc != RICE_OK || priv_mkdir_p(dst_dir, dir_priv) != 0) {
     closedir(d);
-    return RICE_ERR_FS;
+    return (rc != RICE_OK) ? rc : RICE_ERR_FS;
   }
 
-  int rc = RICE_OK;
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
     if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0 ||
@@ -328,15 +631,18 @@ static int install_dir_recursive(const char *src_dir, const char *dst_dir,
       ui_warn("skipping symlink '%s'", src_child);
     } else if (S_ISDIR(st.st_mode)) {
       rc = install_dir_recursive(src_child, dst_child, ask_overwrite,
-                                 batch_stdin, count);
+                                 batch_stdin, pctx, tx, count);
     } else if (S_ISREG(st.st_mode)) {
       if (ask_overwrite && file_exists(dst_child))
         rc = confirm_overwrite(dst_child, batch_stdin);
       if (rc == RICE_OK) {
-        if (stage_copy_atomic(src_child, dst_child) != 0)
-          rc = RICE_ERR_FS;
-        else
-          (*count)++;
+        int file_priv = 0;
+        rc = ensure_priv_auth(pctx, dst_child, &file_priv);
+        if (rc == RICE_OK) {
+          rc = tx_backup_and_copy(tx, src_child, dst_child, file_priv);
+          if (rc == RICE_OK)
+            (*count)++;
+        }
       }
     }
 
@@ -377,23 +683,36 @@ static char *resolve_dir_dest(const struct parsed_source *src,
     const char *b = path_basename(src->local_path);
     if (b && b[0] != '\0' && strcmp(b, ".") != 0)
       return path_normalize(b);
-  } else if ((src->kind == SRC_DIRECT_URL && src->direct_url &&
-              archive_type_from_name(src->direct_url) == ARCHIVE_ZIP) ||
-             (src->kind == SRC_LOCAL_ARCHIVE && src->local_path &&
-              archive_type_from_name(src->local_path) == ARCHIVE_ZIP)) {
-    const char *raw =
-        (src->kind == SRC_DIRECT_URL) ? src->direct_url : src->local_path;
-    const char *b = path_basename(raw);
-    if (b && b[0] != '\0') {
-      char *name = rice_strdup(b);
-      if (name) {
-        size_t len = strlen(name);
-        if (len > 4)
-          name[len - 4] = '\0';
-        char *res =
-            (name[0] != '\0') ? path_normalize(name) : path_normalize(".");
-        free(name);
-        return res;
+  } else {
+    enum archive_type at = ARCHIVE_NONE;
+    const char *raw = NULL;
+    if (src->kind == SRC_DIRECT_URL && src->direct_url) {
+      raw = src->direct_url;
+      at = archive_type_from_name(raw);
+    } else if (src->kind == SRC_LOCAL_ARCHIVE && src->local_path) {
+      raw = src->local_path;
+      at = archive_type_from_name(raw);
+    }
+    if (at != ARCHIVE_NONE && raw) {
+      const char *b = path_basename(raw);
+      if (b && b[0] != '\0') {
+        char *name = rice_strdup(b);
+        if (name) {
+          size_t len = strlen(name);
+          size_t ext_len = 4;
+          if (at == ARCHIVE_TAR_ZST)
+            ext_len = 8;
+          else if (at == ARCHIVE_TAR_XZ ||
+                   (at == ARCHIVE_TAR_GZ && len > 7 &&
+                    strcmp(name + len - 7, ".tar.gz") == 0))
+            ext_len = 7;
+          if (len > ext_len)
+            name[len - ext_len] = '\0';
+          char *res =
+              (name[0] != '\0') ? path_normalize(name) : path_normalize(".");
+          free(name);
+          return res;
+        }
       }
     }
   }
@@ -408,10 +727,16 @@ static int install_dir_summary(const char *src_dir,
   if (!dst)
     return RICE_ERR_FS;
 
+  struct priv_ctx pctx = {0};
+  struct tx_log tx = {0};
   size_t count = 0;
-  int rc = install_dir_recursive(src_dir, dst, 1, batch_stdin, &count);
-  if (rc == RICE_OK)
+  int rc = install_dir_recursive(src_dir, dst, 1, batch_stdin, &pctx, &tx, &count);
+  if (rc == RICE_OK) {
+    tx_commit(&tx);
     ui_ok("Installed %zu file(s) to %s", count, dst);
+  } else {
+    tx_rollback(&tx);
+  }
   free(dst);
   return rc;
 }
@@ -493,14 +818,29 @@ static int install_git_repo(const char *clone_dir,
   free(root_norm);
   if (rc == RICE_OK && file_exists(dst))
     rc = confirm_overwrite(dst, batch_stdin);
-  if (rc == RICE_OK && mkdir_p(dst) != 0)
+
+  struct priv_ctx pctx = {0};
+  int priv = 0;
+  if (rc == RICE_OK)
+    rc = ensure_priv_auth(&pctx, dst, &priv);
+  if (rc == RICE_OK && priv_mkdir_p(dst, priv) != 0)
     rc = RICE_ERR_FS;
   if (rc == RICE_OK) {
     char *src_dir = path_join(clone_dir, ".");
-    char *cp_args[] = {"cp", "-a", "--", src_dir, dst, NULL};
-    if (!src_dir || run_process(cp_args) != 0) {
-      ui_err("failed to copy repository to %s", dst);
-      rc = RICE_ERR_FS;
+    if (!src_dir) {
+      rc = RICE_ERR_GENERAL;
+    } else if (priv) {
+      char *cp_args[] = {"sudo", "cp", "-a", "--", src_dir, dst, NULL};
+      if (run_process(cp_args) != 0) {
+        ui_err("failed to copy repository to %s", dst);
+        rc = RICE_ERR_FS;
+      }
+    } else {
+      char *cp_args[] = {"cp", "-a", "--", src_dir, dst, NULL};
+      if (run_process(cp_args) != 0) {
+        ui_err("failed to copy repository to %s", dst);
+        rc = RICE_ERR_FS;
+      }
     }
     free(src_dir);
   }
@@ -870,7 +1210,7 @@ static int install_edit_root(const char *src_root, int is_single_file,
     return RICE_ERR_FS;
   }
   fprintf(mf, "# <source> : <destination>\n"
-              "# Remove lines to skip files.'$' = original filename\n\n ");
+              "# Remove lines to skip files.'$' = original filename\n\n");
   for (size_t i = 0; i < n_entries; i++) {
     const char *rel = entries[i].rel;
     const char *slash = strrchr(rel, '/');
@@ -1031,15 +1371,32 @@ static int install_edit_root(const char *src_root, int is_single_file,
   }
 
   if (rc == RICE_OK) {
-    for (size_t i = 0; i < n_plan; i++) {
-      if (stage_copy_atomic(plan[i].staged, plan[i].dst) != 0) {
-        ui_err("failed to install '%s'", plan[i].dst);
-        rc = RICE_ERR_FS;
-        break;
+    struct priv_ctx pctx = {0};
+    int *plan_priv = calloc(n_plan, sizeof(*plan_priv));
+    if (!plan_priv) {
+      rc = RICE_ERR_GENERAL;
+    } else {
+      for (size_t i = 0; i < n_plan && rc == RICE_OK; i++)
+        rc = ensure_priv_auth(&pctx, plan[i].dst, &plan_priv[i]);
+
+      if (rc == RICE_OK) {
+        struct tx_log tx = {0};
+        for (size_t i = 0; i < n_plan; i++) {
+          rc = tx_backup_and_copy(&tx, plan[i].staged, plan[i].dst, plan_priv[i]);
+          if (rc != RICE_OK) {
+            ui_err("failed to install '%s'", plan[i].dst);
+            break;
+          }
+        }
+        if (rc == RICE_OK) {
+          tx_commit(&tx);
+          ui_ok("Installed %zu file(s)", n_plan);
+        } else {
+          tx_rollback(&tx);
+        }
       }
+      free(plan_priv);
     }
-    if (rc == RICE_OK)
-      ui_ok("Installed %zu file(s)", n_plan);
   }
 
   free_edit_plan(plan, n_plan);
@@ -1097,6 +1454,170 @@ static int install_extracted_archive(const char *archive_path,
   return rc;
 }
 
+static char g_active_dl_tmp[256];
+
+static void dl_signal_cleanup(int sig)
+{
+  if (g_active_dl_tmp[0] != '\0') {
+    unlink(g_active_dl_tmp);
+    g_active_dl_tmp[0] = '\0';
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+static void cache_dir_path(char *out, size_t cap)
+{
+  snprintf(out, cap, "/tmp/rice-%lu", (unsigned long)getuid());
+}
+
+static uint64_t fnv1a_64(const char *s, uint64_t seed)
+{
+  uint64_t h = seed;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    h ^= *p;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static char *cache_path_for_url(const char *cdir, const char *url, const char *hint_name)
+{
+  const char *base = (hint_name && hint_name[0]) ? hint_name : path_basename(url);
+  if (!base || base[0] == '\0')
+    base = "download";
+
+  char clean[65];
+  size_t k = 0;
+  for (size_t i = 0; base[i] != '\0' && k + 1 < sizeof(clean); i++) {
+    unsigned char c = (unsigned char)base[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+      clean[k++] = (char)c;
+    else
+      clean[k++] = '_';
+  }
+  clean[k] = '\0';
+
+  uint64_t h1 = fnv1a_64(url, 14695981039346656037ULL);
+  uint64_t h2 = fnv1a_64(url, 1099511628211ULL ^ strlen(url));
+
+  size_t cap = strlen(cdir) + 1 + 5 + 32 + 1 + k + 1;
+  char *out = malloc(cap);
+  if (!out)
+    return NULL;
+  snprintf(out, cap, "%s/rice-%016llx%016llx-%s", cdir,
+           (unsigned long long)h1, (unsigned long long)h2, clean);
+  return out;
+}
+
+static int ensure_cache_dir(const char *cdir)
+{
+  if (mkdir(cdir, 0700) != 0 && errno != EEXIST)
+    return -1;
+  struct stat st;
+  if (lstat(cdir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid())
+    return -1;
+  return 0;
+}
+
+static int is_valid_cached_file(const char *path)
+{
+  struct stat st;
+  return path && lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+         st.st_size > 0 && access(path, R_OK) == 0;
+}
+
+static int download_cached(const char *url, const char *hint_name,
+                           char **cache_out, int *hit_out)
+{
+  if (cache_out)
+    *cache_out = NULL;
+  if (hit_out)
+    *hit_out = 0;
+
+  char cdir[64];
+  cache_dir_path(cdir, sizeof(cdir));
+  if (!url || ensure_cache_dir(cdir) != 0)
+    return RICE_ERR_FS;
+
+  char *cache_path = cache_path_for_url(cdir, url, hint_name);
+  if (!cache_path)
+    return RICE_ERR_GENERAL;
+
+  if (is_valid_cached_file(cache_path)) {
+    if (hit_out)
+      *hit_out = 1;
+    *cache_out = cache_path;
+    return RICE_OK;
+  }
+
+  char tmp_path[128];
+  snprintf(tmp_path, sizeof(tmp_path), "%s/.rice-dl-XXXXXX", cdir);
+  int fd = mkstemp(tmp_path);
+  if (fd < 0) {
+    free(cache_path);
+    return RICE_ERR_FS;
+  }
+  close(fd);
+
+  snprintf(g_active_dl_tmp, sizeof(g_active_dl_tmp), "%s", tmp_path);
+  struct sigaction sa, old_int, old_term;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = dl_signal_cleanup;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, &old_int);
+  sigaction(SIGTERM, &sa, &old_term);
+
+  int rc = download_file(url, tmp_path);
+
+  sigaction(SIGINT, &old_int, NULL);
+  sigaction(SIGTERM, &old_term, NULL);
+  g_active_dl_tmp[0] = '\0';
+
+  if (rc != RICE_OK || !is_valid_cached_file(tmp_path)) {
+    unlink(tmp_path);
+    free(cache_path);
+    return (rc != RICE_OK) ? rc : RICE_ERR_SOURCE;
+  }
+
+  if (rename(tmp_path, cache_path) != 0) {
+    unlink(tmp_path);
+    free(cache_path);
+    return RICE_ERR_FS;
+  }
+
+  *cache_out = cache_path;
+  return RICE_OK;
+}
+
+static int extract_cached_archive(const char *url, const char *hint_name,
+                                  const char *extract_dir,
+                                  char **cached_file_out, int cache_hit) {
+  if (archive_validate_and_extract(*cached_file_out, extract_dir) == RICE_OK)
+    return RICE_OK;
+
+  unlink(*cached_file_out);
+  free(*cached_file_out);
+  *cached_file_out = NULL;
+  if (!cache_hit)
+    return RICE_ERR_SOURCE;
+
+  int dl_rc = download_cached(url, hint_name, cached_file_out, NULL);
+  if (dl_rc != RICE_OK)
+    return dl_rc;
+
+  rm_rf(extract_dir);
+  if (mkdir_p(extract_dir) != 0 ||
+      archive_validate_and_extract(*cached_file_out, extract_dir) != RICE_OK) {
+    unlink(*cached_file_out);
+    free(*cached_file_out);
+    *cached_file_out = NULL;
+    return RICE_ERR_SOURCE;
+  }
+  return RICE_OK;
+}
+
 static int install_one(const char *source_arg, const char *dest_arg,
                        int batch_stdin, int edit_mode) {
   if (!edit_mode && !dest_arg && source_arg && source_arg[0] != '\0' &&
@@ -1111,6 +1632,7 @@ static int install_one(const char *source_arg, const char *dest_arg,
   if (rc != RICE_OK)
     return rc;
 
+  char *cached_file = NULL;
   char *tmpdir = make_private_tmpdir("rice-install");
   if (!tmpdir) {
     free_source(&src);
@@ -1119,7 +1641,7 @@ static int install_one(const char *source_arg, const char *dest_arg,
 
   if (src.kind == SRC_LOCAL_FILE) {
     rc = edit_mode ? install_edit_root(src.local_path, 1, &src, tmpdir)
-                   : install_single_file(src.local_path, dest_arg, batch_stdin);
+                   : install_single_file(src.local_path, dest_arg, NULL, batch_stdin);
   } else if (src.kind == SRC_LOCAL_DIR) {
     rc = edit_mode
              ? install_edit_root(src.local_path, 0, &src, tmpdir)
@@ -1131,50 +1653,59 @@ static int install_one(const char *source_arg, const char *dest_arg,
     const char *bname = path_basename(src.direct_url);
     if (!bname || bname[0] == '\0')
       bname = "download";
-    char *dl_path = path_join(tmpdir, bname);
-    if (!dl_path) {
-      rc = RICE_ERR_GENERAL;
-    } else {
-      rc = download_file(src.direct_url, dl_path);
-      if (rc == RICE_OK) {
-        if (archive_type_from_name(dl_path) != ARCHIVE_NONE) {
-          rc = install_extracted_archive(dl_path, &src, dest_arg, batch_stdin,
-                                         edit_mode, tmpdir);
+    int cache_hit = 0;
+    rc = download_cached(src.direct_url, bname, &cached_file, &cache_hit);
+    if (rc == RICE_OK) {
+      if (archive_type_from_name(cached_file) != ARCHIVE_NONE) {
+        char *extract_dir = path_join(tmpdir, "extract");
+        if (!extract_dir || mkdir_p(extract_dir) != 0) {
+          free(extract_dir);
+          rc = RICE_ERR_FS;
         } else {
-          rc = edit_mode ? install_edit_root(dl_path, 1, &src, tmpdir)
-                         : install_single_file(dl_path, dest_arg, batch_stdin);
+          rc = extract_cached_archive(src.direct_url, bname, extract_dir,
+                                      &cached_file, cache_hit);
+          if (rc == RICE_OK && dir_has_entries(extract_dir)) {
+            rc = edit_mode ? install_edit_root(extract_dir, 0, &src, tmpdir)
+                           : install_dir_summary(extract_dir, &src, dest_arg, batch_stdin);
+          }
+          free(extract_dir);
         }
+      } else {
+        rc = edit_mode ? install_edit_root(cached_file, 1, &src, tmpdir)
+                       : install_single_file(cached_file, dest_arg, bname, batch_stdin);
       }
-      free(dl_path);
     }
   } else if (src.kind == SRC_GIT_REPO) {
     /* Fast path 1: single file via raw URL */
     if (src.raw_url && src.subpath) {
       const char *bname = path_basename(src.subpath);
-      char *dl_path = path_join(tmpdir, (bname && bname[0]) ? bname : "download");
       ui_set_err_quiet(1);
-      int dl_rc = dl_path ? download_file(src.raw_url, dl_path) : RICE_ERR_GENERAL;
+      int dl_rc = download_cached(src.raw_url, (bname && bname[0]) ? bname : "download",
+                                  &cached_file, NULL);
       ui_set_err_quiet(0);
       if (dl_rc == RICE_OK) {
-        rc = edit_mode ? install_edit_root(dl_path, 1, &src, tmpdir)
-                       : install_single_file(dl_path, dest_arg, batch_stdin);
-        free(dl_path);
+        rc = edit_mode ? install_edit_root(cached_file, 1, &src, tmpdir)
+                       : install_single_file(cached_file, dest_arg,
+                                             (bname && bname[0]) ? bname : NULL,
+                                             batch_stdin);
         goto cleanup;
       }
-      free(dl_path);
     }
 
     /* Fast path 2: entire repository via tarball */
     if (src.archive_url && !src.subpath) {
-      char *dl_path = path_join(tmpdir, "repo.tar.gz");
       char *extract_dir = path_join(tmpdir, "extract");
+      int cache_hit = 0;
       ui_set_err_quiet(1);
-      int dl_rc = (dl_path && extract_dir &&
-                   download_file(src.archive_url, dl_path) == RICE_OK &&
-                   mkdir_p(extract_dir) == 0 &&
-                   archive_validate_and_extract(dl_path, extract_dir) == RICE_OK)
+      int dl_rc = (extract_dir && mkdir_p(extract_dir) == 0 &&
+                   download_cached(src.archive_url, "repo.tar.gz", &cached_file, &cache_hit) == RICE_OK)
                       ? RICE_OK
                       : RICE_ERR_SOURCE;
+      if (dl_rc == RICE_OK) {
+        if (extract_cached_archive(src.archive_url, "repo.tar.gz", extract_dir,
+                                   &cached_file, cache_hit) != RICE_OK)
+          dl_rc = RICE_ERR_SOURCE;
+      }
       ui_set_err_quiet(0);
       if (dl_rc == RICE_OK) {
         char *top = find_single_subdir(extract_dir);
@@ -1182,11 +1713,9 @@ static int install_one(const char *source_arg, const char *dest_arg,
                                   batch_stdin, edit_mode, tmpdir);
         free(top);
         free(extract_dir);
-        free(dl_path);
         goto cleanup;
       }
       free(extract_dir);
-      free(dl_path);
     }
 
     /* Fallback (or subdirectory sparse checkout): shallow git clone */
@@ -1267,7 +1796,7 @@ static int install_one(const char *source_arg, const char *dest_arg,
                    : install_dir_summary(target, &src, dest_arg, batch_stdin);
         } else {
           rc = edit_mode ? install_edit_root(target, 1, &src, tmpdir)
-                         : install_single_file(target, dest_arg, batch_stdin);
+                         : install_single_file(target, dest_arg, NULL, batch_stdin);
         }
       }
       free(target);
@@ -1276,10 +1805,138 @@ static int install_one(const char *source_arg, const char *dest_arg,
   }
 
 cleanup:
+  free(cached_file);
   rm_rf(tmpdir);
   free(tmpdir);
   free_source(&src);
   return rc;
+}
+
+struct batch_item {
+  char *src;
+  char *dst;
+  int valid;
+};
+
+static int is_repo_shorthand_pkg(const char *source_arg, const char *dest_arg) {
+  return !dest_arg && source_arg && source_arg[0] != '\0' &&
+         strchr(source_arg, '/') == NULL &&
+         strncmp(source_arg, "http://", 7) != 0 &&
+         strncmp(source_arg, "https://", 8) != 0 && !file_exists(source_arg);
+}
+
+static int run_install_batch(void) {
+  if (ui_is_tty(stdin))
+    ui_info("Enter sources (one per line, Ctrl+D to install):");
+
+  struct batch_item *items = NULL;
+  size_t n_items = 0, cap_items = 0;
+  char *line = NULL;
+  size_t line_cap = 0;
+  ssize_t nread;
+
+  while ((nread = getline(&line, &line_cap, stdin)) >= 0) {
+    while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r'))
+      line[--nread] = '\0';
+
+    char *p = trim_ws(line);
+    if (*p == '\0' || *p == '#')
+      continue;
+
+    char *src = p;
+    while (*p && *p != ' ' && *p != '\t')
+      p++;
+    char *dst = NULL;
+    if (*p != '\0') {
+      *p++ = '\0';
+      while (*p == ' ' || *p == '\t')
+        p++;
+      if (*p != '\0')
+        dst = p;
+    }
+
+    if (n_items == cap_items) {
+      size_t ncap = cap_items ? cap_items * 2 : 16;
+      struct batch_item *grown = realloc(items, ncap * sizeof(*grown));
+      if (!grown) {
+        free(line);
+        for (size_t i = 0; i < n_items; i++) {
+          free(items[i].src);
+          free(items[i].dst);
+        }
+        free(items);
+        return RICE_ERR_GENERAL;
+      }
+      items = grown;
+      cap_items = ncap;
+    }
+
+    items[n_items].src = rice_strdup(src);
+    items[n_items].dst = dst ? rice_strdup(dst) : NULL;
+    items[n_items].valid = 1;
+    if (!items[n_items].src || (dst && !items[n_items].dst)) {
+      free(items[n_items].src);
+      free(items[n_items].dst);
+      free(line);
+      for (size_t i = 0; i < n_items; i++) {
+        free(items[i].src);
+        free(items[i].dst);
+      }
+      free(items);
+      return RICE_ERR_GENERAL;
+    }
+    n_items++;
+  }
+  free(line);
+
+  if (n_items == 0) {
+    free(items);
+    return RICE_OK;
+  }
+
+  size_t failures = 0;
+  int last_err = RICE_OK;
+
+  for (size_t i = 0; i < n_items; i++) {
+    if (is_repo_shorthand_pkg(items[i].src, items[i].dst))
+      continue;
+    struct parsed_source parsed;
+    int vrc = parse_install_source(items[i].src, &parsed);
+    if (vrc != RICE_OK) {
+      items[i].valid = 0;
+      failures++;
+      if (last_err == RICE_OK)
+        last_err = vrc;
+    } else {
+      free_source(&parsed);
+    }
+  }
+
+  ui_info("Installing %zu source(s)...", n_items);
+  for (size_t i = 0; i < n_items; i++) {
+    ui_info("[%zu/%zu] %s", i + 1, n_items, items[i].src);
+    if (!items[i].valid)
+      continue;
+    int rc = install_one(items[i].src, items[i].dst, 1, 0);
+    if (rc != RICE_OK) {
+      failures++;
+      if (last_err == RICE_OK)
+        last_err = rc;
+    }
+  }
+
+  for (size_t i = 0; i < n_items; i++) {
+    free(items[i].src);
+    free(items[i].dst);
+  }
+  free(items);
+
+  if (failures > 0) {
+    ui_err("%zu of %zu source(s) failed", failures, n_items);
+    return last_err;
+  }
+  ui_ok("Installed %zu source(s)", n_items);
+  return RICE_OK;
 }
 
 int cmd_install(int argc, char **argv) {
@@ -1311,33 +1968,8 @@ int cmd_install(int argc, char **argv) {
   if (npos == 1 || npos == 2)
     return install_one(pos[0], (npos == 2) ? pos[1] : NULL, 0, 0);
 
-  if (npos == 0) {
-    char line[2048];
-    while (fgets(line, sizeof(line), stdin)) {
-      line[strcspn(line, "\r\n")] = '\0';
-      char *p = line;
-      while (*p == ' ' || *p == '\t')
-        p++;
-      if (*p == '\0' || *p == '#')
-        continue;
-
-      char *src = p;
-      while (*p && *p != ' ' && *p != '\t')
-        p++;
-      char *dst = NULL;
-      if (*p != '\0') {
-        *p++ = '\0';
-        while (*p == ' ' || *p == '\t')
-          p++;
-        if (*p != '\0')
-          dst = p;
-      }
-      int rc = install_one(src, dst, 1, 0);
-      if (rc != RICE_OK)
-        return rc;
-    }
-    return RICE_OK;
-  }
+  if (npos == 0)
+    return run_install_batch();
 
   return ui_err_usage("rice install <source> [destination]");
 }

@@ -1166,35 +1166,11 @@ out_paths:
 	return rc;
 }
 
-void print_bin_help(void)
-{
-	const char *h = ui_color(stdout, UI_CLR_HEAD);
-	const char *r = ui_color(stdout, UI_CLR_RESET);
-
-	printf("%sUsage:%s\n"
-	       "  rice bin <source> [name] [--tag <version>] [--name <name>]\n"
-	       "  rice bin list\n"
-	       "  rice bin remove <name>\n\n"
-	       "%sOptions:%s\n"
-	       "  --tag <version>   Release tag (overrides tag in URL)\n"
-	       "  --name <name>     Installed command/manifest name (overrides positional name)\n"
-	       "  -h, --help        Show this help message\n\n"
-	       "%sExamples:%s\n"
-	       "  rice bin sharkdp/bat\n"
-	       "  rice bin https://github.com/h-jangra/rice/releases/tag/v0.1.1 rice1\n"
-	       "  rice bin ./mytool --name tool\n"
-	       "  rice bin list\n"
-	       "  rice bin remove tool\n",
-	       h, r, h, r, h, r);
-}
-
 int cmd_bin(int argc, char **argv)
 {
 	for (int i = 0; i < argc; i++) {
-		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-			print_bin_help();
-			return RICE_OK;
-		}
+		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)
+			return ui_print_cmd_help("bin");
 	}
 
 	if (argc < 1)

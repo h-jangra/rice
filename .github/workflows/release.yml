@@ -9,8 +9,15 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
@@ -24,16 +31,54 @@ jobs:
         run: |
           mkdir -p dist
           TAG_NAME="${GITHUB_REF#refs/tags/}"
+          ARCH="${{ matrix.arch }}"
+          PKG_DIR="rice-${TAG_NAME}-${ARCH}-linux"
           make clean && make CC=clang VERSION="${TAG_NAME}"
-          cp rice dist/rice-x86_64-linux
+          make docs CC=clang VERSION="${TAG_NAME}"
+          cp rice "dist/rice-${ARCH}-linux"
+          mkdir -p "dist/${PKG_DIR}/man" "dist/${PKG_DIR}/completions"
+          cp rice "dist/${PKG_DIR}/rice"
+          cp man/rice.1 "dist/${PKG_DIR}/man/rice.1"
+          cp completions/rice.bash completions/_rice completions/rice.fish "dist/${PKG_DIR}/completions/"
+          tar -C dist -czf "dist/rice-${ARCH}-linux.tar.gz" "${PKG_DIR}"
+          rm -rf "dist/${PKG_DIR}"
 
       - name: Verify
-        run: ./dist/rice-x86_64-linux --version
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          ARCH="${{ matrix.arch }}"
+          PKG_DIR="rice-${TAG_NAME}-${ARCH}-linux"
+          "./dist/rice-${ARCH}-linux" --version
+          ARCHIVE_LIST="$(tar -tzf "dist/rice-${ARCH}-linux.tar.gz")"
+          printf '%s\n' "${ARCHIVE_LIST}"
+          for f in rice man/rice.1 completions/rice.bash completions/_rice completions/rice.fish; do
+            printf '%s\n' "${ARCHIVE_LIST}" | grep -qx "${PKG_DIR}/${f}"
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rice-${{ matrix.arch }}-linux
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/rice-x86_64-linux
+            dist/rice-x86_64-linux.tar.gz
+            dist/rice-aarch64-linux
+            dist/rice-aarch64-linux.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

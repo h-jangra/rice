@@ -36,28 +36,45 @@ static void test_ui_formatting_and_tty(void)
 		unsetenv("TERM");
 	}
 
-	/* Command-specific help for all refactored commands */
-	const char *cmds[] = {
-		"init", "add", "remove", "list", "status", "diff",
-		"push", "pull", "switch", "branches",
-		"discard", "restore", "doctor", NULL
-	};
-	for (size_t i = 0; cmds[i]; i++) {
-		char *out = NULL, *err = NULL;
-		char *argv[] = {"./rice", (char *)cmds[i], "--help", NULL};
-		assert(run_process_io(argv, &out, &err) == RICE_OK);
-		assert(out && strstr(out, "Usage:") != NULL);
-		assert(strstr(out, "\033[") == NULL);
-		assert(err && err[0] == '\0');
-		free(out);
-		free(err);
+	/* Command-specific help for all commands: ASCII-only & help <cmd> == <cmd> --help */
+	for (size_t i = 0; i < N_COMMANDS; i++) {
+		const char *name = COMMANDS[i].name;
+		char *out_h = NULL, *err_h = NULL;
+		char *out_f = NULL, *err_f = NULL;
+		char *argv_h[] = {"./rice", "help", (char *)name, NULL};
+		char *argv_f[] = {"./rice", (char *)name, "--help", NULL};
+		assert(run_process_io(argv_h, &out_h, &err_h) == RICE_OK);
+		assert(run_process_io(argv_f, &out_f, &err_f) == RICE_OK);
+		assert(out_h && out_f && strcmp(out_h, out_f) == 0);
+		assert(strstr(out_h, "USAGE\n") != NULL);
+		assert(strstr(out_h, "\033[") == NULL);
+		for (const unsigned char *p = (const unsigned char *)out_h; *p; p++)
+			assert(*p <= 0x7E);
+		assert(err_h && err_h[0] == '\0');
+		assert(err_f && err_f[0] == '\0');
+		free(out_h);
+		free(err_h);
+		free(out_f);
+		free(err_f);
 	}
 
-	/* Unknown help topic returns RICE_ERR_ARGS with Rice error format */
+	/* Unknown help topic and unknown --help exit 2 and print to stderr */
 	char *out = NULL, *err = NULL;
 	char *bad_help[] = {"./rice", "help", "no-such-cmd", NULL};
 	assert(run_process_io(bad_help, &out, &err) == RICE_ERR_ARGS);
-	assert(err && strstr(err, "rice: unknown help topic") != NULL);
+	assert(out && out[0] == '\0');
+	assert(err && strstr(err, "error: unknown command 'no-such-cmd'") != NULL);
+	assert(strstr(err, "REPOSITORY\n") != NULL);
+	for (const unsigned char *p = (const unsigned char *)err; *p; p++)
+		assert(*p <= 0x7E);
+	free(out);
+	free(err);
+
+	char *bad_flag[] = {"./rice", "no-such-cmd", "--help", NULL};
+	assert(run_process_io(bad_flag, &out, &err) == RICE_ERR_ARGS);
+	assert(out && out[0] == '\0');
+	assert(err && strstr(err, "error: unknown command 'no-such-cmd'") != NULL);
+	assert(strstr(err, "REPOSITORY\n") != NULL);
 	assert(strstr(err, "\033[") == NULL);
 	free(out);
 	free(err);
@@ -178,16 +195,16 @@ static void test_subprocess_failures_and_progress(void)
 
 static void test_help_and_push_commit(void)
 {
-	/* Compact default output: rice, rice -h, rice --help */
+	/* Compact default output (rice, rice -h) vs full top-level (rice --help, rice help) */
 	char *out_def = NULL, *err_def = NULL;
 	assert(run_process_io((char *[]){"./rice", NULL}, &out_def, &err_def) == RICE_ERR_ARGS);
-	assert(out_def && strstr(out_def, "rice " RICE_VERSION) != NULL);
-	assert(strstr(out_def, "dotfiles:") != NULL);
-	assert(strstr(out_def, "installers:") != NULL);
-	assert(strstr(out_def, "utility:") != NULL);
-	assert(strstr(out_def, "Use 'rice help' for examples and detailed help.") != NULL);
-	assert(strstr(out_def, "examples:") == NULL);
-	assert(strstr(out_def, "\n  commit ") == NULL);
+	assert(out_def && strstr(out_def, "rice " RICE_VERSION " - ") != NULL);
+	assert(strstr(out_def, "repository ") != NULL);
+	assert(strstr(out_def, "installation ") != NULL);
+	assert(strstr(out_def, "utilities ") != NULL);
+	assert(strstr(out_def, "rice help <command>  detailed help") != NULL);
+	for (const unsigned char *p = (const unsigned char *)out_def; *p; p++)
+		assert(*p <= 0x7E);
 	free(err_def);
 
 	char *out_h = NULL, *err_h = NULL;
@@ -195,23 +212,72 @@ static void test_help_and_push_commit(void)
 	assert(out_h && strcmp(out_h, out_def) == 0);
 	free(out_h);
 	free(err_h);
+	free(out_def);
 
 	char *out_help_flag = NULL, *err_help_flag = NULL;
 	assert(run_process_io((char *[]){"./rice", "--help", NULL}, &out_help_flag, &err_help_flag) == RICE_OK);
-	assert(out_help_flag && strcmp(out_help_flag, out_def) == 0);
-	free(out_help_flag);
+	assert(out_help_flag && strstr(out_help_flag, "REPOSITORY\n") != NULL);
+	assert(strstr(out_help_flag, "INSTALLATION\n") != NULL);
+	assert(strstr(out_help_flag, "UTILITIES\n") != NULL);
+	assert(strstr(out_help_flag, "GLOBAL OPTIONS\n") != NULL);
+	for (const unsigned char *p = (const unsigned char *)out_help_flag; *p; p++)
+		assert(*p <= 0x7E);
 	free(err_help_flag);
-	free(out_def);
 
-	/* Full help: rice help includes examples */
 	char *out_full = NULL, *err_full = NULL;
 	assert(run_process_io((char *[]){"./rice", "help", NULL}, &out_full, &err_full) == RICE_OK);
-	assert(out_full && strstr(out_full, "dotfiles:") != NULL);
-	assert(strstr(out_full, "examples:") != NULL);
-	assert(strstr(out_full, "rice push\n") != NULL);
-	assert(strstr(out_full, "\n  commit ") == NULL);
+	assert(out_full && strcmp(out_full, out_help_flag) == 0);
+	free(out_help_flag);
 	free(out_full);
 	free(err_full);
+
+	/* Color-enabled TTY help output vs NO_COLOR TTY help output */
+	{
+		const char *pty_script =
+			"import pty, os, sys\n"
+			"pid, fd = pty.fork()\n"
+			"if pid == 0:\n"
+			"    if os.environ.get('TERM', 'dumb') == 'dumb':\n"
+			"        os.environ['TERM'] = 'xterm-256color'\n"
+			"    os.execvp(sys.argv[1], sys.argv[1:])\n"
+			"out = bytearray()\n"
+			"while True:\n"
+			"    try:\n"
+			"        d = os.read(fd, 4096)\n"
+			"        if not d: break\n"
+			"        out.extend(d)\n"
+			"    except OSError:\n"
+			"        break\n"
+			"_, st = os.waitpid(pid, 0)\n"
+			"sys.stdout.buffer.write(out)\n"
+			"sys.exit(os.waitstatus_to_exitcode(st))\n";
+
+		char *tty_full = NULL;
+		char *tty_cmd[] = {"python3", "-c", (char *)pty_script, "./rice", "help", NULL};
+		assert(run_process_capture(tty_cmd, &tty_full) == RICE_OK && tty_full);
+		assert(strstr(tty_full, UI_CLR_HEAD "REPOSITORY" UI_CLR_RESET) != NULL);
+		assert(strstr(tty_full, UI_CLR_HEAD "INSTALLATION" UI_CLR_RESET) != NULL);
+		assert(strstr(tty_full, UI_CLR_HEAD "UTILITIES" UI_CLR_RESET) != NULL);
+		assert(strstr(tty_full, UI_CLR_CMD "init" UI_CLR_RESET) != NULL);
+		assert(strstr(tty_full, UI_CLR_WARN "-h, --help" UI_CLR_RESET) != NULL);
+		assert(strstr(tty_full, UI_CLR_DIM) != NULL);
+		free(tty_full);
+
+		char *tty_sw = NULL;
+		char *tty_sw_cmd[] = {"python3", "-c", (char *)pty_script, "./rice", "help", "switch", NULL};
+		assert(run_process_capture(tty_sw_cmd, &tty_sw) == RICE_OK && tty_sw);
+		assert(strstr(tty_sw, UI_CLR_ALIAS "sw" UI_CLR_RESET) != NULL);
+		assert(strstr(tty_sw, UI_CLR_WARN "<branch>" UI_CLR_RESET) != NULL);
+		free(tty_sw);
+
+		assert(setenv("NO_COLOR", "1", 1) == 0);
+		char *tty_nc = NULL;
+		assert(run_process_capture(tty_cmd, &tty_nc) == RICE_OK && tty_nc);
+		assert(strstr(tty_nc, "\033[") == NULL);
+		assert(strstr(tty_nc, "REPOSITORY") != NULL);
+		free(tty_nc);
+		unsetenv("NO_COLOR");
+	}
 
 	/* Standalone commit command and help topic are removed */
 	char *out_ci = NULL, *err_ci = NULL;
@@ -220,20 +286,20 @@ static void test_help_and_push_commit(void)
 	free(out_ci);
 	free(err_ci);
 	assert(run_process_io((char *[]){"./rice", "help", "commit", NULL}, &out_ci, &err_ci) == RICE_ERR_ARGS);
-	assert(err_ci && strstr(err_ci, "unknown help topic 'commit'") != NULL);
+	assert(err_ci && strstr(err_ci, "error: unknown command 'commit'") != NULL);
 	free(out_ci);
 	free(err_ci);
 
 	/* Command-specific help via rice help <cmd> and alias */
 	char *out_cmd = NULL, *err_cmd = NULL;
 	assert(run_process_io((char *[]){"./rice", "help", "push", NULL}, &out_cmd, &err_cmd) == RICE_OK);
-	assert(out_cmd && strstr(out_cmd, "Usage: rice push\n") != NULL);
-	assert(strstr(out_cmd, "dotfiles:") == NULL);
+	assert(out_cmd && strstr(out_cmd, "rice push - ") != NULL);
+	assert(strstr(out_cmd, "REPOSITORY\n") == NULL);
 	free(out_cmd);
 	free(err_cmd);
 
 	assert(run_process_io((char *[]){"./rice", "help", "a", NULL}, &out_cmd, &err_cmd) == RICE_OK);
-	assert(out_cmd && strstr(out_cmd, "Usage: rice add <path...>") != NULL);
+	assert(out_cmd && strstr(out_cmd, "rice add <path...>") != NULL);
 	free(out_cmd);
 	free(err_cmd);
 
@@ -472,7 +538,7 @@ int main(void)
 	char *out = NULL;
 	char *h1[] = {"./rice", "--help", NULL};
 	assert(run_process_capture(h1, &out) == RICE_OK);
-	assert(out && strstr(out, "dotfiles:") && strstr(out, "installers:") && strstr(out, "utility:"));
+	assert(out && strstr(out, "REPOSITORY") && strstr(out, "INSTALLATION") && strstr(out, "UTILITIES"));
 	assert(strstr(out, "\033[") == NULL); /* Non-TTY must not emit ANSI escapes */
 	free(out);
 
@@ -483,13 +549,13 @@ int main(void)
 
 	char *h3[] = {"./rice", "i", "--help", NULL};
 	assert(run_process_capture(h3, &out) == RICE_OK);
-	assert(out && strstr(out, "rice install <source> [destination]") != NULL);
+	assert(out && strstr(out, "rice install <src> [dest]") != NULL);
 	free(out);
 
 	/* --help handled before validating extra/invalid arguments */
 	char *h4[] = {"./rice", "install", "bad/arg/1", "extra", "--help", NULL};
 	assert(run_process_capture(h4, &out) == RICE_OK);
-	assert(out && strstr(out, "Sources:") != NULL);
+	assert(out && strstr(out, "ARGUMENTS\n") != NULL);
 	free(out);
 
 	/* 2. Color handling (NO_COLOR & non-TTY) */

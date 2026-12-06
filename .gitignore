@@ -1,4 +1,6 @@
 rice
+completions
+man
 rice.exe
 dist/
 build/

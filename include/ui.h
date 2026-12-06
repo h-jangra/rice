@@ -6,6 +6,8 @@
 
 /* ANSI color codes */
 #define UI_CLR_HEAD  "\033[1;36m"
+#define UI_CLR_CMD   "\033[1;32m"
+#define UI_CLR_ALIAS "\033[34m"
 #define UI_CLR_OK    "\033[32m"
 #define UI_CLR_ERR   "\033[31m"
 #define UI_CLR_WARN  "\033[33m"
@@ -60,9 +62,41 @@ void ui_progress_update(struct ui_progress *p, long long done, long long total);
 void ui_progress_pct(struct ui_progress *p, int pct);
 void ui_progress_finish(struct ui_progress *p, int ok, const char *msg);
 
-/* Command-specific help and usage */
-void ui_print_main_help(void);
-void ui_print_full_help(void);
+/* Command help registry and renderers */
+enum cmd_group {
+	CMD_GROUP_DOTFILES = 0,
+	CMD_GROUP_INSTALLERS,
+	CMD_GROUP_UTILITY
+};
+
+struct help_kv {
+	const char *key;
+	const char *desc;
+};
+
+struct rice_command_help {
+	const char *name;
+	const char *alias;
+	enum cmd_group group;
+	const char *top_usage;
+	const char *summary;
+	const char *const *usages;
+	size_t n_usages;
+	const char *description;
+	const struct help_kv *args;
+	size_t n_args;
+	const struct help_kv *options;
+	size_t n_options;
+	const char *const *examples;
+	size_t n_examples;
+};
+
+extern const struct rice_command_help COMMANDS[];
+extern const size_t N_COMMANDS;
+
+void render_top_level(FILE *out, int full);
+void render_command(FILE *out, const struct rice_command_help *cmd);
+const struct rice_command_help *find_command_help(const char *name_or_alias);
 int ui_print_cmd_help(const char *cmd);
 
 #endif

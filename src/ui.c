@@ -471,120 +471,518 @@ void ui_progress_finish(struct ui_progress *p, int ok, const char *msg)
 	}
 }
 
-static void print_compact_help(int show_hint)
-{
-	const char *h = ui_color(stdout, UI_CLR_HEAD);
-	const char *d = ui_color(stdout, UI_CLR_DIM);
-	const char *r = ui_color(stdout, UI_CLR_RESET);
-
-	printf("%srice%s %s - minimal dotfile, file, and binary manager\n\n"
-	       "%sUsage:%s rice <command> [args]\n\n"
-	       "%sdotfiles:%s\n"
-	       "  init [remote] [-f]            initialize repository\n"
-	       "  add <path...>            %s(a)%s  track files\n"
-	       "  remove <path>           %s(rm)%s  untrack files\n"
-	       "  list                    %s(ls)%s  list tracked files\n"
-	       "  status                  %s(st)%s  show changes\n"
-	       "  diff [path]              %s(d)%s  show differences\n"
-	       "  push                     %s(p)%s  commit and push\n"
-	       "  pull [-f]               %s(pl)%s  fetch and integrate updates\n"
-	       "  switch [-c] <branch>    %s(sw)%s  switch branch\n"
-	       "  branches [-a]           %s(br)%s  list branches\n"
-	       "  discard [path] [-f]    %s(dis)%s  discard changes\n"
-	       "  restore                 %s(rs)%s  restore missing files\n\n"
-	       "%sinstallers:%s\n"
-	       "  install <src> [dest]     %s(i)%s  install files\n"
-	       "  bin <command>                 manage binaries\n\n"
-	       "%sutility:%s\n"
-	       "  doctor                        check repository health\n"
-	       "  help [command]                show help\n"
-	       "  version                       show version\n",
-	       h, r, RICE_VERSION,
-	       h, r,
-	       h, r,
-	       d, r, d, r, d, r, d, r, d, r, d, r, d, r, d, r, d, r, d, r, d, r,
-	       h, r,
-	       d, r,
-	       h, r);
-
-	if (show_hint)
-		printf("\nUse 'rice help' for examples and detailed help.\n");
-}
-
-void ui_print_main_help(void)
-{
-	print_compact_help(1);
-}
-
-void ui_print_full_help(void)
-{
-	const char *h = ui_color(stdout, UI_CLR_HEAD);
-	const char *r = ui_color(stdout, UI_CLR_RESET);
-
-	print_compact_help(0);
-	printf("\n%soptions:%s\n"
-	       "  -h, --help                    show compact help\n"
-	       "  -V, --version                 show version\n\n"
-	       "%sexamples:%s\n"
-	       "  rice init git@github.com:user/dotfiles.git\n"
-	       "  rice add ~/.bashrc ~/.config/nvim\n"
-	       "  rice push\n"
-	       "  rice i https://github.com/user/repo/tree/main/browser\n"
-	       "  rice bin sharkdp/bat\n",
-	       h, r, h, r);
-}
-
-struct cmd_help_entry {
-	const char *name;
-	const char *alias;
-	const char *usage;
-	const char *summary;
+static const char *const init_usages[] = {
+	"rice init [remote] [-f]",
+	"rice init [remote] [--force]"
+};
+static const struct help_kv init_args[] = {
+	{"[remote]", "Optional Git remote URL to set as origin"}
+};
+static const struct help_kv init_opts[] = {
+	{"-f, --force", "Reinitialize existing repository after backing it up"}
+};
+static const char *const init_examples[] = {
+	"rice init",
+	"rice init git@github.com:user/dotfiles.git"
 };
 
-static const struct cmd_help_entry cmd_helps[] = {
-	{"init", NULL, "rice init [remote] [--force]", "Initialize ~/.rice bare repository (--force reinitializes with backup)."},
-	{"add", "a", "rice add <path...>", "Track one or more dotfiles in ~/.rice."},
-	{"remove", "rm", "rice remove <path>", "Untrack a dotfile without deleting it from HOME."},
-	{"list", "ls", "rice list", "List all tracked dotfiles."},
-	{"status", "st", "rice status", "Show repository status."},
-	{"diff", "d", "rice diff [path]", "Show uncommitted changes for tracked dotfiles."},
-	{"push", "p", "rice push", "Stage tracked changes, commit if needed, and push to remote."},
-	{"pull", "pl", "rice pull [-f]", "Pull updates from remote (-f allows pulling with local changes)."},
-	{"switch", "sw", "rice switch [-c] <branch>", "Switch branches (-c creates a new branch)."},
-	{"branches", "br", "rice branches [-a|--all]", "List local branches (-a/--all fetches and lists remote branches)."},
-	{"discard", "dis", "rice discard [path...] [-f]", "Discard uncommitted changes (-f skips confirmation)."},
-	{"restore", "rs", "rice restore", "Restore missing tracked dotfiles from HEAD into HOME (preserves conflicts)."},
-	{"doctor", NULL, "rice doctor", "Check required/optional tools and repository health."},
-	{"help", NULL, "rice help [command]", "Show help for rice or a specific command."},
-	{"version", NULL, "rice version", "Print the rice version."},
-	{NULL, NULL, NULL, NULL}
+static const char *const add_usages[] = {"rice add <path...>", "rice a <path...>"};
+static const struct help_kv add_args[] = {
+	{"<path...>", "One or more files or directories inside HOME"}
 };
+static const char *const add_examples[] = {
+	"rice add ~/.bashrc ~/.config/nvim",
+	"rice a ~/.zshrc"
+};
+
+static const char *const remove_usages[] = {"rice remove <path>", "rice rm <path>"};
+static const struct help_kv remove_args[] = {
+	{"<path>", "Tracked file or directory to untrack"}
+};
+static const char *const remove_examples[] = {
+	"rice remove ~/.bashrc",
+	"rice rm ~/.config/nvim"
+};
+
+static const char *const list_usages[] = {"rice list", "rice ls"};
+static const char *const list_examples[] = {"rice list", "rice ls"};
+
+static const char *const status_usages[] = {"rice status", "rice st"};
+static const char *const status_examples[] = {"rice st", "rice status"};
+
+static const char *const diff_usages[] = {"rice diff [path]", "rice d [path]"};
+static const struct help_kv diff_args[] = {
+	{"[path]", "Optional tracked path to limit diff output"}
+};
+static const char *const diff_examples[] = {"rice diff", "rice d ~/.bashrc"};
+
+static const char *const push_usages[] = {"rice push", "rice p"};
+static const char *const push_examples[] = {"rice push", "rice p"};
+
+static const char *const pull_usages[] = {"rice pull [-f]", "rice pl [-f]"};
+static const struct help_kv pull_opts[] = {
+	{"-f", "Allow pulling when local uncommitted changes exist"}
+};
+static const char *const pull_examples[] = {"rice pull", "rice pl -f"};
+
+static const char *const switch_usages[] = {
+	"rice switch <branch>",
+	"rice switch -c <branch>",
+	"rice sw [-c] <branch>"
+};
+static const struct help_kv switch_args[] = {
+	{"<branch>", "Branch to switch to"}
+};
+static const struct help_kv switch_opts[] = {
+	{"-c", "Create the branch if it does not exist"}
+};
+static const char *const switch_examples[] = {
+	"rice switch main",
+	"rice sw -c feature/login"
+};
+
+static const char *const branches_usages[] = {
+	"rice branches [-a]",
+	"rice br [-a|--all]"
+};
+static const struct help_kv branches_opts[] = {
+	{"-a, --all", "Fetch and list remote branches as well"}
+};
+static const char *const branches_examples[] = {"rice branches", "rice br -a"};
+
+static const char *const restore_usages[] = {"rice restore", "rice rs"};
+static const char *const restore_examples[] = {"rice restore", "rice rs"};
+
+static const char *const install_usages[] = {
+	"rice install <src> [dest]",
+	"rice install -e <src>",
+	"rice i <src> [dest]"
+};
+static const struct help_kv install_args[] = {
+	{"<src>", "Local path, ~/.rice path, owner/repo[/path], or URL"},
+	{"[dest]", "Destination (default: current directory)"}
+};
+static const struct help_kv install_opts[] = {
+	{"-e, --edit", "Edit installation manifest before installing"}
+};
+static const char *const install_examples[] = {
+	"rice i ~/Downloads/theme",
+	"rice i https://github.com/user/repo/tree/main/browser",
+	"rice i -e https://example.com/fonts.zip"
+};
+
+static const char *const bin_usages[] = {
+	"rice bin <source> [name] [--tag <version>] [--name <name>]",
+	"rice bin list",
+	"rice bin remove <name>"
+};
+static const struct help_kv bin_args[] = {
+	{"<source>", "GitHub repo (owner/repo), release URL, or local binary"},
+	{"[name]", "Optional installed command name"}
+};
+static const struct help_kv bin_opts[] = {
+	{"--tag <version>", "Release tag (overrides tag in URL)"},
+	{"--name <name>", "Installed command/manifest name"}
+};
+static const char *const bin_examples[] = {
+	"rice bin sharkdp/bat",
+	"rice bin https://github.com/h-jangra/rice/releases/tag/v0.1.1 rice1",
+	"rice bin list"
+};
+
+static const char *const doctor_usages[] = {"rice doctor"};
+static const char *const doctor_examples[] = {"rice doctor"};
+
+static const char *const help_usages[] = {"rice help [command]"};
+static const struct help_kv help_args[] = {
+	{"[command]", "Command name or alias to inspect"}
+};
+static const char *const help_examples[] = {"rice help", "rice help switch"};
+
+static const char *const version_usages[] = {"rice version"};
+static const char *const version_examples[] = {"rice version"};
+
+#define ARR_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+const struct rice_command_help COMMANDS[] = {
+	{
+		"init", NULL, CMD_GROUP_DOTFILES,
+		"init [remote] [-f]", "Initialize the dotfile repository",
+		init_usages, ARR_LEN(init_usages),
+		"Creates the ~/.rice bare Git repository. With -f, backs up and\n"
+		"reinitializes an existing repository.",
+		init_args, ARR_LEN(init_args),
+		init_opts, ARR_LEN(init_opts),
+		init_examples, ARR_LEN(init_examples)
+	},
+	{
+		"add", "a", CMD_GROUP_DOTFILES,
+		"add <path...>", "Track files",
+		add_usages, ARR_LEN(add_usages),
+		"Tracks files or directories inside HOME in the ~/.rice repository.",
+		add_args, ARR_LEN(add_args),
+		NULL, 0,
+		add_examples, ARR_LEN(add_examples)
+	},
+	{
+		"remove", "rm", CMD_GROUP_DOTFILES,
+		"remove <path>", "Untrack files",
+		remove_usages, ARR_LEN(remove_usages),
+		"Stops tracking a file or directory without deleting it from HOME.",
+		remove_args, ARR_LEN(remove_args),
+		NULL, 0,
+		remove_examples, ARR_LEN(remove_examples)
+	},
+	{
+		"list", "ls", CMD_GROUP_DOTFILES,
+		"list", "List tracked files",
+		list_usages, ARR_LEN(list_usages),
+		"Lists all dotfiles currently tracked in ~/.rice.",
+		NULL, 0, NULL, 0,
+		list_examples, ARR_LEN(list_examples)
+	},
+	{
+		"status", "st", CMD_GROUP_DOTFILES,
+		"status", "Show working-tree changes",
+		status_usages, ARR_LEN(status_usages),
+		"Shows tracked files that are modified, staged, or missing\n"
+		"compared to the last commit.",
+		NULL, 0, NULL, 0,
+		status_examples, ARR_LEN(status_examples)
+	},
+	{
+		"diff", "d", CMD_GROUP_DOTFILES,
+		"diff [path]", "Show differences",
+		diff_usages, ARR_LEN(diff_usages),
+		"Shows uncommitted changes for tracked dotfiles.",
+		diff_args, ARR_LEN(diff_args),
+		NULL, 0,
+		diff_examples, ARR_LEN(diff_examples)
+	},
+	{
+		"push", "p", CMD_GROUP_DOTFILES,
+		"push", "Commit and push changes",
+		push_usages, ARR_LEN(push_usages),
+		"Stages tracked changes, creates a commit if needed, and pushes\n"
+		"to the configured remote.",
+		NULL, 0, NULL, 0,
+		push_examples, ARR_LEN(push_examples)
+	},
+	{
+		"pull", "pl", CMD_GROUP_DOTFILES,
+		"pull [-f]", "Fetch and integrate remote updates",
+		pull_usages, ARR_LEN(pull_usages),
+		"Fetches and integrates updates from the remote repository.",
+		NULL, 0,
+		pull_opts, ARR_LEN(pull_opts),
+		pull_examples, ARR_LEN(pull_examples)
+	},
+	{
+		"switch", "sw", CMD_GROUP_DOTFILES,
+		"switch [-c] <branch>", "Switch branch (create with -c)",
+		switch_usages, ARR_LEN(switch_usages),
+		"Switches the working tree to <branch>. With -c, creates the\n"
+		"branch first.",
+		switch_args, ARR_LEN(switch_args),
+		switch_opts, ARR_LEN(switch_opts),
+		switch_examples, ARR_LEN(switch_examples)
+	},
+	{
+		"branches", "br", CMD_GROUP_DOTFILES,
+		"branches [-a]", "List branches (all with -a)",
+		branches_usages, ARR_LEN(branches_usages),
+		"Lists local branches in ~/.rice, or local and remote branches\n"
+		"when -a is passed.",
+		NULL, 0,
+		branches_opts, ARR_LEN(branches_opts),
+		branches_examples, ARR_LEN(branches_examples)
+	},
+	{
+		"restore", "rs", CMD_GROUP_DOTFILES,
+		"restore", "Restore missing tracked files",
+		restore_usages, ARR_LEN(restore_usages),
+		"Restores missing tracked dotfiles from HEAD into HOME while\n"
+		"preserving conflicting local files.",
+		NULL, 0, NULL, 0,
+		restore_examples, ARR_LEN(restore_examples)
+	},
+	{
+		"install", "i", CMD_GROUP_INSTALLERS,
+		"install <src> [dest]", "Install files from a path or URL",
+		install_usages, ARR_LEN(install_usages),
+		"Installs files, directories, or archives from a local path,\n"
+		"~/.rice HEAD, owner/repo shorthand, or URL.",
+		install_args, ARR_LEN(install_args),
+		install_opts, ARR_LEN(install_opts),
+		install_examples, ARR_LEN(install_examples)
+	},
+	{
+		"bin", NULL, CMD_GROUP_INSTALLERS,
+		"bin <command>", "Install/manage a binary",
+		bin_usages, ARR_LEN(bin_usages),
+		"Installs, lists, or removes prebuilt binaries from GitHub\n"
+		"releases, URLs, or local executables.",
+		bin_args, ARR_LEN(bin_args),
+		bin_opts, ARR_LEN(bin_opts),
+		bin_examples, ARR_LEN(bin_examples)
+	},
+	{
+		"doctor", NULL, CMD_GROUP_UTILITY,
+		"doctor", "Check repository health",
+		doctor_usages, ARR_LEN(doctor_usages),
+		"Checks required and optional tools and verifies ~/.rice health.",
+		NULL, 0, NULL, 0,
+		doctor_examples, ARR_LEN(doctor_examples)
+	},
+	{
+		"help", NULL, CMD_GROUP_UTILITY,
+		"help [command]", "Show help (this screen, or per-command)",
+		help_usages, ARR_LEN(help_usages),
+		"Shows top-level help or detailed help for a specific command.",
+		help_args, ARR_LEN(help_args),
+		NULL, 0,
+		help_examples, ARR_LEN(help_examples)
+	},
+	{
+		"version", NULL, CMD_GROUP_UTILITY,
+		"version", "Show version",
+		version_usages, ARR_LEN(version_usages),
+		"Prints the installed rice version.",
+		NULL, 0, NULL, 0,
+		version_examples, ARR_LEN(version_examples)
+	}
+};
+
+const size_t N_COMMANDS = ARR_LEN(COMMANDS);
+
+enum kv_style {
+	KV_CMD = 0,
+	KV_ARG_FLAG,
+	KV_USAGE_LINE
+};
+
+static void print_cmd_line(FILE *out, const char *line)
+{
+	const char *c = ui_color(out, UI_CLR_CMD);
+	const char *r = ui_color(out, UI_CLR_RESET);
+	if (strncmp(line, "rice ", 5) != 0) {
+		fputs(line, out);
+		return;
+	}
+	const char *rest = line + 5;
+	const char *end = rest;
+	/* Highlight "rice <cmd>" when <cmd> is a literal command word */
+	if (*rest != '\0' && *rest != '<' && *rest != '[' && *rest != '-') {
+		while (*end && *end != ' ')
+			end++;
+	} else {
+		end = line + 4;
+	}
+	fprintf(out, "%s%.*s%s%s", c, (int)(end - line), line, r, end);
+}
+
+static void print_key_colored(FILE *out, const char *key, enum kv_style style)
+{
+	const char *c = ui_color(out, UI_CLR_CMD);
+	const char *y = ui_color(out, UI_CLR_WARN);
+	const char *r = ui_color(out, UI_CLR_RESET);
+
+	if (style == KV_USAGE_LINE) {
+		print_cmd_line(out, key);
+		return;
+	}
+	if (style == KV_ARG_FLAG) {
+		fprintf(out, "%s%s%s", y, key, r);
+		return;
+	}
+	const char *sp = strchr(key, ' ');
+	if (!sp) {
+		fprintf(out, "%s%s%s", c, key, r);
+		return;
+	}
+	fprintf(out, "%s%.*s%s%s%s%s", c, (int)(sp - key), key, r, y, sp, r);
+}
+
+static void print_kv_section(FILE *out, const char *title,
+                             const struct help_kv *rows, size_t n,
+                             enum kv_style style)
+{
+	const char *h = ui_color(out, UI_CLR_HEAD);
+	const char *d = ui_color(out, UI_CLR_DIM);
+	const char *r = ui_color(out, UI_CLR_RESET);
+
+	size_t max_len = 0;
+	for (size_t i = 0; i < n; i++) {
+		size_t len = strlen(rows[i].key);
+		if (len > max_len)
+			max_len = len;
+	}
+	fprintf(out, "%s%s%s\n", h, title, r);
+	for (size_t i = 0; i < n; i++) {
+		fputs("  ", out);
+		print_key_colored(out, rows[i].key, style);
+		if (rows[i].desc && rows[i].desc[0] != '\0') {
+			size_t pad = max_len - strlen(rows[i].key) + 2;
+			for (size_t s = 0; s < pad; s++)
+				fputc(' ', out);
+			fprintf(out, "%s%s%s", d, rows[i].desc, r);
+		}
+		fputc('\n', out);
+	}
+}
+
+static void print_group_section(FILE *out, const char *title, enum cmd_group group)
+{
+	struct help_kv rows[16];
+	size_t n = 0;
+	for (size_t i = 0; i < N_COMMANDS && n < ARR_LEN(rows); i++) {
+		if (COMMANDS[i].group == group) {
+			rows[n].key = COMMANDS[i].top_usage;
+			rows[n].desc = COMMANDS[i].summary;
+			n++;
+		}
+	}
+	print_kv_section(out, title, rows, n, KV_CMD);
+}
+
+static void print_compact_group(FILE *out, const char *label, enum cmd_group group)
+{
+	const char *h = ui_color(out, UI_CLR_HEAD);
+	const char *c = ui_color(out, UI_CLR_CMD);
+	const char *r = ui_color(out, UI_CLR_RESET);
+
+	fprintf(out, "%s%-14s%s", h, label, r);
+	int first = 1;
+	for (size_t i = 0; i < N_COMMANDS; i++) {
+		if (COMMANDS[i].group == group) {
+			fprintf(out, "%s%s%s%s", first ? "" : " ", c, COMMANDS[i].name, r);
+			first = 0;
+		}
+	}
+	fputc('\n', out);
+}
+
+void render_top_level(FILE *out, int full)
+{
+	const char *c = ui_color(out, UI_CLR_CMD);
+	const char *d = ui_color(out, UI_CLR_DIM);
+	const char *r = ui_color(out, UI_CLR_RESET);
+
+	if (!full) {
+		fprintf(out, "%srice%s %s - %sdotfile, file & binary manager%s\n\n",
+		        c, r, RICE_VERSION, d, r);
+		print_compact_group(out, "repository", CMD_GROUP_DOTFILES);
+		print_compact_group(out, "installation", CMD_GROUP_INSTALLERS);
+		print_compact_group(out, "utilities", CMD_GROUP_UTILITY);
+		fputc('\n', out);
+		print_cmd_line(out, "rice help");
+		fprintf(out, " <command>  %sdetailed help%s\n", d, r);
+		print_cmd_line(out, "rice version");
+		fprintf(out, "         %sversion info%s\n", d, r);
+		return;
+	}
+
+	static const struct help_kv usage_rows[] = {
+		{"rice <command> [args]", ""},
+		{"rice <command> --help", "show detailed help for a command"}
+	};
+	static const struct help_kv global_opts[] = {
+		{"-h, --help", "Show this help"},
+		{"-V, --version", "Show version"}
+	};
+
+	fprintf(out, "%srice%s %s - %sminimal dotfile, file, and binary manager%s\n\n",
+	        c, r, RICE_VERSION, d, r);
+	print_kv_section(out, "USAGE", usage_rows, ARR_LEN(usage_rows), KV_USAGE_LINE);
+	fputc('\n', out);
+	print_group_section(out, "REPOSITORY", CMD_GROUP_DOTFILES);
+	fputc('\n', out);
+	print_group_section(out, "INSTALLATION", CMD_GROUP_INSTALLERS);
+	fputc('\n', out);
+	print_group_section(out, "UTILITIES", CMD_GROUP_UTILITY);
+	fputc('\n', out);
+	print_kv_section(out, "GLOBAL OPTIONS", global_opts, ARR_LEN(global_opts), KV_ARG_FLAG);
+	fprintf(out, "\n%sRun 'rice help <command>' for examples and options.%s\n", d, r);
+}
+
+void render_command(FILE *out, const struct rice_command_help *cmd)
+{
+	const char *h = ui_color(out, UI_CLR_HEAD);
+	const char *c = ui_color(out, UI_CLR_CMD);
+	const char *a = ui_color(out, UI_CLR_ALIAS);
+	const char *d = ui_color(out, UI_CLR_DIM);
+	const char *r = ui_color(out, UI_CLR_RESET);
+
+	fprintf(out, "%srice %s%s - %s%s%s\n\n%sUSAGE%s\n",
+	        c, cmd->name, r, d, cmd->summary, r, h, r);
+	for (size_t i = 0; i < cmd->n_usages; i++) {
+		fputs("  ", out);
+		print_cmd_line(out, cmd->usages[i]);
+		fputc('\n', out);
+	}
+
+	if (cmd->alias)
+		fprintf(out, "\n%sALIASES%s\n  %s%s%s\n", h, r, a, cmd->alias, r);
+
+	if (cmd->description && cmd->description[0] != '\0') {
+		fprintf(out, "\n%sDESCRIPTION%s\n", h, r);
+		const char *p = cmd->description;
+		while (*p) {
+			const char *nl = strchr(p, '\n');
+			if (nl) {
+				fprintf(out, "  %s%.*s%s\n", d, (int)(nl - p), p, r);
+				p = nl + 1;
+			} else {
+				fprintf(out, "  %s%s%s\n", d, p, r);
+				break;
+			}
+		}
+	}
+
+	if (cmd->n_args > 0) {
+		fputc('\n', out);
+		print_kv_section(out, "ARGUMENTS", cmd->args, cmd->n_args, KV_ARG_FLAG);
+	}
+	if (cmd->n_options > 0) {
+		fputc('\n', out);
+		print_kv_section(out, "OPTIONS", cmd->options, cmd->n_options, KV_ARG_FLAG);
+	}
+	if (cmd->n_examples > 0) {
+		fprintf(out, "\n%sEXAMPLES%s\n", h, r);
+		for (size_t i = 0; i < cmd->n_examples; i++) {
+			fputs("  ", out);
+			print_cmd_line(out, cmd->examples[i]);
+			fputc('\n', out);
+		}
+	}
+}
+
+const struct rice_command_help *find_command_help(const char *name_or_alias)
+{
+	if (!name_or_alias)
+		return NULL;
+	for (size_t i = 0; i < N_COMMANDS; i++) {
+		if (strcmp(name_or_alias, COMMANDS[i].name) == 0 ||
+		    (COMMANDS[i].alias && strcmp(name_or_alias, COMMANDS[i].alias) == 0))
+			return &COMMANDS[i];
+	}
+	return NULL;
+}
 
 int ui_print_cmd_help(const char *cmd)
 {
 	if (!cmd) {
-		ui_print_main_help();
+		render_top_level(stdout, 1);
 		return RICE_OK;
 	}
-	if (strcmp(cmd, "install") == 0 || strcmp(cmd, "i") == 0) {
-		print_install_help();
+	const struct rice_command_help *entry = find_command_help(cmd);
+	if (entry) {
+		render_command(stdout, entry);
 		return RICE_OK;
 	}
-	if (strcmp(cmd, "bin") == 0) {
-		print_bin_help();
-		return RICE_OK;
-	}
-
-	for (size_t i = 0; cmd_helps[i].name != NULL; i++) {
-		if (strcmp(cmd, cmd_helps[i].name) == 0 ||
-		    (cmd_helps[i].alias && strcmp(cmd, cmd_helps[i].alias) == 0)) {
-			const char *h = ui_color(stdout, UI_CLR_HEAD);
-			const char *r = ui_color(stdout, UI_CLR_RESET);
-			printf("%sUsage:%s %s\n%s\n", h, r, cmd_helps[i].usage, cmd_helps[i].summary);
-			return RICE_OK;
-		}
-	}
-
-	ui_err("unknown help topic '%s'", cmd);
+	const char *e = ui_color(stderr, UI_CLR_ERR);
+	const char *r = ui_color(stderr, UI_CLR_RESET);
+	fprintf(stderr, "%serror: unknown command '%s'%s\n\n", e, cmd, r);
+	render_top_level(stderr, 1);
 	return RICE_ERR_ARGS;
 }

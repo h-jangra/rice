@@ -1282,44 +1282,6 @@ cleanup:
   return rc;
 }
 
-void print_install_help(void) {
-  const char *h = ui_color(stdout, UI_CLR_HEAD);
-  const char *d = ui_color(stdout, UI_CLR_DIM);
-  const char *r = ui_color(stdout, UI_CLR_RESET);
-
-  printf(
-      "%sUsage:%s\n"
-      "  rice install <source> [destination]\n"
-      "  rice install -e <source>\n"
-      "  rice install                          %s(read sources from "
-      "stdin)%s\n\n"
-      "%sAlias:%s\n"
-      "  rice i\n\n"
-      "%sOptions:%s\n"
-      "  -e, --edit    Edit installation manifest before installing\n"
-      "  -h, --help    Show this help message\n\n"
-      "%sSources:%s\n"
-      "  <name>                                File or directory name in "
-      "~/.rice HEAD\n"
-      "  owner/repo[/path]                     GitHub shorthand\n"
-      "  https://github.com/...                Repo, tree, blob, or raw URL\n"
-      "  https://gitlab.com/...                Repo, tree, blob, or raw URL\n"
-      "  https://codeberg.org/...              Repo, src, or raw URL\n"
-      "  https://...                           Direct file or archive URL\n"
-      "  <local-path>                          File, directory, or archive "
-      "(.tar.*, .zip)\n\n"
-      "%sExamples:%s\n"
-      "  rice i https://github.com/user/repo/tree/main/browser\n"
-      "      Install into ./browser/\n"
-      "  rice i https://github.com/user/repo/tree/main/browser .\n"
-      "      Install contents directly into the current directory\n"
-      "  rice i user/dotfiles/nvim ~/.config/nvim\n"
-      "      Install a repo subdirectory into ~/.config/nvim\n"
-      "  rice i -e https://example.com/fonts.zip\n"
-      "      Select and redirect files interactively before installing\n",
-      h, r, d, r, h, r, h, r, h, r, h, r);
-}
-
 int cmd_install(int argc, char **argv) {
   int edit_mode = 0;
   const char *pos[2] = {NULL, NULL};
@@ -1327,8 +1289,7 @@ int cmd_install(int argc, char **argv) {
 
   for (int i = 0; i < argc; i++) {
     if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-      print_install_help();
-      return RICE_OK;
+      return ui_print_cmd_help("install");
     } else if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--edit") == 0) {
       edit_mode = 1;
     } else if (argv[i][0] == '-' && argv[i][1] != '\0') {

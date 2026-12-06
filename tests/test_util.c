@@ -195,7 +195,7 @@ static void test_cli_binary(void)
 
 	char *help_argv[] = {"./rice", "help", NULL};
 	assert(run_process_capture(help_argv, &out) == 0);
-	assert(out && strstr(out, "Usage: rice") != NULL);
+	assert(out && strstr(out, "USAGE") != NULL);
 	free(out);
 
 	char *bad_argv[] = {"./rice", "unknown-cmd", NULL};

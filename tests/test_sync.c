@@ -639,34 +639,12 @@ int main(void)
 	char *pull_argv[] = {"./rice", "pl", NULL};
 	assert(run_process(pull_argv) != RICE_OK);
 
-	/* Discard -f reverts tracked edit */
-	char *dis_argv[] = {"./rice", "dis", "-f", bashrc, NULL};
-	assert(run_process(dis_argv) == RICE_OK);
-
-	FILE *f = fopen(bashrc, "r");
-	assert(f != NULL);
-	char buf[32] = {0};
-	assert(fgets(buf, sizeof(buf), f) != NULL);
-	fclose(f);
-	assert(strcmp(buf, "v2\n") == 0);
-
-	/* Discard -f on untracked symlink removes symlink without touching target */
-	char *target = path_join(fake_home, "keep.txt");
-	char *linkpath = path_join(fake_home, "untracked_link");
-	write_text(target, "keep");
-	assert(symlink(target, linkpath) == 0);
-	char *dis_link[] = {"./rice", "discard", "-f", linkpath, NULL};
-	assert(run_process(dis_link) == RICE_OK);
-	assert(file_exists(linkpath) == 0);
-	assert(file_exists(target) == 1);
-
-	/* Switch back to master and pull when clean */
+	/* Restore clean content and switch back to master and pull when clean */
+	write_text(bashrc, "v2\n");
 	char *sw_master[] = {"./rice", "sw", "master", NULL};
 	assert(run_process(sw_master) == RICE_OK);
 	assert(run_process(pull_argv) == RICE_OK);
 
-	free(target);
-	free(linkpath);
 	free(bashrc);
 	free(rice_dir);
 	rm_rf_test(fake_home);

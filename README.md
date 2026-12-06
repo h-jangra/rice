@@ -53,6 +53,7 @@ rice init username/dotfiles
 rice add ~/.bashrc ~/.config/nvim
 rice status
 rice diff
+rice discard ~/.bashrc
 rice push
 ```
 

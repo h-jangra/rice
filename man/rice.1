@@ -29,9 +29,10 @@ Print the rice version and exit.
 Creates the bare Git repository at ~/.rice.
 With \fB\-f\fR, backs up and reinitializes an existing repository.
 .TP
-.B rice add <path...> 
+.B rice add <path...>
 .RI ( alias: a )
-Tracks files or directories inside HOME.
+Tracks files or directories inside HOME. Inside directories, \fB.git*\fR
+entries are skipped without modifying local files.
 .TP
 .B rice remove <path...>
 .RI ( alias: rm )
@@ -146,6 +147,9 @@ Track files and directories.
 .TP
 .B rice rm ~/.bashrc
 Stop tracking a file without deleting it from HOME.
+.TP
+.B rice dis ~/.bashrc
+Discard tracking changes for a file without deleting or modifying it in HOME.
 .TP
 .B rice list
 List tracked dotfiles.

@@ -718,6 +718,196 @@ static void test_remove_absent_file(void)
 	rm_rf_test(h_dir);
 }
 
+static void test_add_nested_git_dir(void)
+{
+	char tmpl[] = "/tmp/rice-nestedgit-XXXXXX";
+	char *home = mkdtemp(tmpl);
+	assert(home != NULL);
+	assert(setenv("HOME", home, 1) == 0);
+
+	char *init_av[] = {"./rice", "init", NULL};
+	assert(run_process(init_av) == RICE_OK);
+
+	char *rice_dir = path_join(home, ".rice");
+	char *nvim_dir = path_join(home, ".config/nvim");
+	char *nvim_git = path_join(nvim_dir, ".git");
+	char *nvim_lua = path_join(nvim_dir, "lua");
+	assert(mkdir_p(nvim_git) == 0);
+	assert(mkdir_p(nvim_lua) == 0);
+
+	char *git_head = path_join(nvim_git, "HEAD");
+	char *gitignore = path_join(nvim_dir, ".gitignore");
+	char *init_lua = path_join(nvim_dir, "init.lua");
+	char *plug_lua = path_join(nvim_lua, "plugins.lua");
+	char *ignored_lua = path_join(nvim_dir, "ignored.lua");
+	write_text(git_head, "ref: refs/heads/main\n");
+	write_text(gitignore, "ignored.lua\n");
+	write_text(init_lua, "-- init\n");
+	write_text(plug_lua, "-- plugins\n");
+	write_text(ignored_lua, "-- local\n");
+
+	char *add_av[] = {"./rice", "add", nvim_dir, NULL};
+	assert(run_process(add_av) == RICE_OK);
+
+	char *ls_out = NULL;
+	char *ls_av[] = {"git", "--git-dir", rice_dir, "--work-tree", home,
+	                 "ls-files", "--full-name", NULL};
+	assert(run_process_capture(ls_av, &ls_out) == 0 && ls_out != NULL);
+	assert(strstr(ls_out, ".config/nvim/init.lua") != NULL);
+	assert(strstr(ls_out, ".config/nvim/lua/plugins.lua") != NULL);
+	assert(strstr(ls_out, ".config/nvim/ignored.lua") != NULL);
+	assert(strstr(ls_out, ".git") == NULL);
+	free(ls_out);
+
+	/* Local .git and .gitignore on disk must remain untouched */
+	assert(file_exists(git_head) == 1);
+	assert(file_exists(gitignore) == 1);
+
+	/* Also verify replacing a pre-existing 160000 gitlink and rice rm on a staged gitlink */
+	char *dummy = path_join(home, ".dummy");
+	write_text(dummy, "x\n");
+	char *cfg_u[] = {"git", "--git-dir", rice_dir, "config", "user.name", "T", NULL};
+	char *cfg_e[] = {"git", "--git-dir", rice_dir, "config", "user.email", "t@e", NULL};
+	assert(run_process(cfg_u) == 0);
+	assert(run_process(cfg_e) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "reset", "-q", NULL}) == 0);
+	assert(run_process((char *[]){"./rice", "add", dummy, NULL}) == RICE_OK);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "commit", "-q", "-m", "seed", NULL}) == 0);
+
+	/* Make nvim_dir a real git repo and force-stage it as a 160000 gitlink */
+	assert(run_process((char *[]){"git", "-C", nvim_dir, "init", "-q", NULL}) == 0);
+	assert(run_process((char *[]){"git", "-C", nvim_dir, "add", "init.lua", NULL}) == 0);
+	assert(run_process((char *[]){"git", "-C", nvim_dir, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "sub", NULL}) == 0);
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "add", "--", ".config/nvim", NULL}) == 0);
+
+	/* rice rm must untrack the staged gitlink without failing */
+	assert(run_process((char *[]){"./rice", "rm", nvim_dir, NULL}) == RICE_OK);
+
+	/* Re-stage as 160000 gitlink, then rice add must replace it with non-git files */
+	assert(run_process((char *[]){"git", "--git-dir", rice_dir, "--work-tree", home, "add", "--", ".config/nvim", NULL}) == 0);
+	assert(run_process(add_av) == RICE_OK);
+	ls_out = NULL;
+	assert(run_process_capture(ls_av, &ls_out) == 0 && ls_out != NULL);
+	assert(strstr(ls_out, ".config/nvim/init.lua") != NULL);
+	assert(strstr(ls_out, ".config/nvim/lua/plugins.lua") != NULL);
+	free(ls_out);
+	free(dummy);
+
+	free(ignored_lua);
+	free(plug_lua);
+	free(init_lua);
+	free(gitignore);
+	free(git_head);
+	free(nvim_lua);
+	free(nvim_git);
+	free(nvim_dir);
+	free(rice_dir);
+	rm_rf_test(home);
+}
+
+static void test_discard(void)
+{
+	char tmpl[] = "/tmp/rice-discard-XXXXXX";
+	char *home = mkdtemp(tmpl);
+	assert(home != NULL);
+	assert(setenv("HOME", home, 1) == 0);
+
+	char *init_av[] = {"./rice", "init", NULL};
+	assert(run_process(init_av) == RICE_OK);
+
+	char *rice_dir = path_join(home, ".rice");
+	char *cfg_user[] = {"git", "--git-dir", rice_dir, "config", "user.name", "Tester", NULL};
+	char *cfg_mail[] = {"git", "--git-dir", rice_dir, "config", "user.email", "t@e.com", NULL};
+	assert(run_process(cfg_user) == 0);
+	assert(run_process(cfg_mail) == 0);
+
+	/* 1. Discard newly added file before any commit (unborn HEAD) */
+	char *pre = path_join(home, ".prerc");
+	write_text(pre, "pre\n");
+	char *add_pre[] = {"./rice", "add", pre, NULL};
+	assert(run_process(add_pre) == RICE_OK);
+	char *dis_pre[] = {"./rice", "dis", pre, NULL};
+	assert(run_process(dis_pre) == RICE_OK);
+	assert(file_exists(pre) == 1);
+
+	char *st_out = NULL;
+	char *st_av[] = {"./rice", "st", NULL};
+	assert(run_process_capture(st_av, &st_out) == 0 && st_out != NULL);
+	assert(strstr(st_out, "Clean working tree") != NULL);
+	free(st_out);
+
+	/* 2. Commit initial files */
+	char *bashrc = path_join(home, ".bashrc");
+	char *dir = path_join(home, ".mydir");
+	char *f_a = path_join(dir, "a.conf");
+	char *f_b = path_join(dir, "b.conf");
+	assert(mkdir_p(dir) == 0);
+	write_text(bashrc, "v1\n");
+	write_text(f_a, "a1\n");
+	write_text(f_b, "b1\n");
+
+	char *add_init[] = {"./rice", "add", bashrc, dir, NULL};
+	assert(run_process(add_init) == RICE_OK);
+	char *ci_av[] = {"git", "--git-dir", rice_dir, "--work-tree", home,
+	                 "commit", "-m", "init", NULL};
+	assert(run_process(ci_av) == 0);
+
+	/* Modify .bashrc (unstaged), modify+stage a.conf, stage rm b.conf, add new c.conf */
+	write_text(bashrc, "v2\n");
+	write_text(f_a, "a2\n");
+	char *add_a[] = {"./rice", "add", f_a, NULL};
+	assert(run_process(add_a) == RICE_OK);
+	char *rm_b[] = {"./rice", "rm", f_b, NULL};
+	assert(run_process(rm_b) == RICE_OK);
+	char *f_c = path_join(dir, "c.conf");
+	write_text(f_c, "c1\n");
+	char *add_c[] = {"./rice", "add", f_c, NULL};
+	assert(run_process(add_c) == RICE_OK);
+
+	/* Discard .bashrc and .mydir */
+	char *dis_av[] = {"./rice", "discard", bashrc, dir, NULL};
+	assert(run_process(dis_av) == RICE_OK);
+
+	/* Status must be clean */
+	assert(run_process_capture(st_av, &st_out) == 0 && st_out != NULL);
+	assert(strstr(st_out, "Clean working tree") != NULL);
+	free(st_out);
+
+	/* Local files must remain intact with their local edits */
+	FILE *fp = fopen(bashrc, "r");
+	assert(fp != NULL);
+	char buf[32] = {0};
+	assert(fgets(buf, sizeof(buf), fp) != NULL);
+	fclose(fp);
+	assert(strcmp(buf, "v2\n") == 0);
+	assert(file_exists(f_a) == 1);
+	assert(file_exists(f_b) == 1);
+	assert(file_exists(f_c) == 1);
+
+	/* Re-adding .bashrc adopts and stages local changes again */
+	char *readd[] = {"./rice", "add", bashrc, NULL};
+	assert(run_process(readd) == RICE_OK);
+	assert(run_process_capture(st_av, &st_out) == 0 && st_out != NULL);
+	assert(strstr(st_out, ".bashrc") != NULL);
+	free(st_out);
+
+	/* Discarding an untracked path fails */
+	char *untracked = path_join(home, ".nope");
+	write_text(untracked, "x\n");
+	char *dis_nope[] = {"./rice", "dis", untracked, NULL};
+	assert(run_process(dis_nope) != RICE_OK);
+
+	free(untracked);
+	free(f_c);
+	free(f_b);
+	free(f_a);
+	free(dir);
+	free(bashrc);
+	free(pre);
+	free(rice_dir);
+	rm_rf_test(home);
+}
+
 int main(void)
 {
 	assert(freopen("/dev/null", "r", stdin) != NULL);
@@ -1023,6 +1213,8 @@ int main(void)
 	test_metadata_only_switch();
 	test_path_handling_and_list();
 	test_remove_absent_file();
+	test_add_nested_git_dir();
+	test_discard();
 
 	printf("test_repo: all tests passed\n");
 	return 0;

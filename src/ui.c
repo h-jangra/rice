@@ -684,6 +684,13 @@ static const struct help_kv remove_args[] = {
 static const char *const remove_examples[] = {"rice remove ~/.bashrc",
                                               "rice rm ~/.config/nvim"};
 
+static const char *const discard_usages[] = {"rice discard <path...>",
+                                             "rice dis <path...>"};
+static const struct help_kv discard_args[] = {
+    {"<path...>", "One or more tracked files or directories inside HOME"}};
+static const char *const discard_examples[] = {
+    "rice discard ~/.bashrc ~/.config/nvim", "rice dis ~/.zshrc"};
+
 static const char *const list_usages[] = {"rice list", "rice ls"};
 static const char *const list_examples[] = {"rice list", "rice ls"};
 
@@ -785,6 +792,12 @@ const struct rice_command_help COMMANDS[] = {
      "Stops tracking a file or directory without deleting it from HOME.",
      remove_args, ARR_LEN(remove_args), NULL, 0, remove_examples,
      ARR_LEN(remove_examples)},
+    {"discard", "dis", CMD_GROUP_DOTFILES, "discard <path...>",
+     "Discard tracking changes", discard_usages, ARR_LEN(discard_usages),
+     "Discards staged or local tracking changes for files or directories\n"
+     "without deleting or modifying them in HOME.",
+     discard_args, ARR_LEN(discard_args), NULL, 0, discard_examples,
+     ARR_LEN(discard_examples)},
     {"list", "ls", CMD_GROUP_DOTFILES, "list", "List tracked files",
      list_usages, ARR_LEN(list_usages),
      "Lists all dotfiles currently tracked in ~/.rice.", NULL, 0, NULL, 0,

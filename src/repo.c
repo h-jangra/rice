@@ -895,14 +895,136 @@ int cmd_init(int argc, char **argv)
 	return rc;
 }
 
-static const char *home_relpath(const char *norm, const char *home)
+struct collected_file {
+	char *abs_path;
+	int is_exec;
+};
+
+/* Recursively collect regular non-git files (skipping .git* entries) under abs_dir. */
+static int collect_non_git_files(const char *abs_dir, struct collected_file **out_files,
+                                 size_t *out_n, size_t *out_cap)
+{
+	DIR *d = opendir(abs_dir);
+	if (!d)
+		return -1;
+
+	struct dirent *de;
+	int rc = 0;
+	while ((de = readdir(d)) != NULL) {
+		const char *name = de->d_name;
+		if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+		    strncmp(name, ".git", 4) == 0)
+			continue;
+
+		char *child_abs = path_join(abs_dir, name);
+		if (!child_abs) {
+			rc = -1;
+			break;
+		}
+
+		struct stat st;
+		if (lstat(child_abs, &st) != 0) {
+			free(child_abs);
+			continue;
+		}
+
+		if (S_ISDIR(st.st_mode)) {
+			rc = collect_non_git_files(child_abs, out_files, out_n, out_cap);
+			free(child_abs);
+			if (rc != 0)
+				break;
+		} else if (S_ISREG(st.st_mode)) {
+			if (*out_n == *out_cap) {
+				size_t next = (*out_cap) ? (*out_cap * 2) : 32;
+				struct collected_file *grown = realloc(*out_files, next * sizeof(**out_files));
+				if (!grown) {
+					free(child_abs);
+					rc = -1;
+					break;
+				}
+				*out_files = grown;
+				*out_cap = next;
+			}
+			(*out_files)[*out_n].abs_path = child_abs;
+			(*out_files)[*out_n].is_exec = ((st.st_mode & 0111) != 0);
+			(*out_n)++;
+		} else {
+			free(child_abs);
+		}
+	}
+
+	closedir(d);
+	return rc;
+}
+
+static void free_collected_files(struct collected_file *files, size_t n)
+{
+	if (!files)
+		return;
+	for (size_t i = 0; i < n; i++)
+		free(files[i].abs_path);
+	free(files);
+}
+
+static int stage_collected_files(const char *repo, const char *home,
+                                 const struct collected_file *files, size_t n_files)
 {
 	size_t hlen = strlen(home);
-	if (hlen == 1 && home[0] == '/')
-		return norm + 1;
-	if (norm[hlen] == '/')
-		return norm + hlen + 1;
-	return norm;
+	size_t rel_off = (hlen == 1 && home[0] == '/') ? 1 : (hlen + 1);
+
+	for (size_t off = 0; off < n_files; off += 64) {
+		size_t chunk = (n_files - off > 64) ? 64 : (n_files - off);
+		char *ho_args[67];
+		ho_args[0] = "hash-object";
+		ho_args[1] = "-w";
+		ho_args[2] = "--";
+		for (size_t k = 0; k < chunk; k++)
+			ho_args[3 + k] = files[off + k].abs_path;
+
+		char *ho_out = NULL;
+		if (run_git_argv(repo, home, 1, &ho_out, (int)(3 + chunk), ho_args) != 0 || !ho_out) {
+			free(ho_out);
+			return -1;
+		}
+
+		char **oids = NULL;
+		size_t n_oids = 0;
+		if (split_lines(ho_out, &oids, &n_oids) != 0 || n_oids != chunk) {
+			free(oids);
+			free(ho_out);
+			return -1;
+		}
+
+		char *ui_args[2 + 64 * 2];
+		char *specs[64];
+		memset(specs, 0, sizeof(specs));
+		ui_args[0] = "update-index";
+		ui_args[1] = "--add";
+		int argc = 2;
+		int alloc_err = 0;
+		for (size_t k = 0; k < chunk; k++) {
+			const char *mode = files[off + k].is_exec ? "100755" : "100644";
+			const char *rel = files[off + k].abs_path + rel_off;
+			size_t slen = strlen(mode) + 1 + strlen(oids[k]) + 1 + strlen(rel) + 1;
+			specs[k] = malloc(slen);
+			if (!specs[k]) {
+				alloc_err = 1;
+				break;
+			}
+			snprintf(specs[k], slen, "%s,%s,%s", mode, oids[k], rel);
+			ui_args[argc++] = "--cacheinfo";
+			ui_args[argc++] = specs[k];
+		}
+
+		int rc = alloc_err ? -1 : run_git_quiet(repo, home, NULL, "failed to stage path", argc, ui_args);
+		for (size_t k = 0; k < chunk; k++)
+			free(specs[k]);
+		free(oids);
+		free(ho_out);
+		if (rc != 0)
+			return -1;
+	}
+	return 0;
 }
 
 int cmd_add(int argc, char **argv)
@@ -930,15 +1052,14 @@ int cmd_add(int argc, char **argv)
 		if (looks_like_secret(norm))
 			ui_warn("'%s' may contain sensitive secrets", norm);
 
-		const char *rel = home_relpath(norm, home);
-		char *ls_args[] = {"-c", "core.quotePath=false", "ls-files", "--full-name", "--", (char *)rel};
+		char *ls_args[] = {"-c", "core.quotePath=false", "ls-files", "--full-name", "--", norm};
 		char *ls_out = NULL;
+		size_t keep = 0;
 		if (run_git_argv(repo, home, 1, &ls_out, 6, ls_args) == 0 && ls_out && ls_out[0] != '\0') {
 			char **unskip = NULL;
 			size_t n_unskip = 0;
 			if (split_lines(ls_out, &unskip, &n_unskip) == 0 && n_unskip > 0) {
 				/* Only adopt entries that exist on disk; keep absent inherited files skip-worktree */
-				size_t keep = 0;
 				for (size_t j = 0; j < n_unskip; j++) {
 					char *disk = path_join(home, unskip[j]);
 					if (disk && file_exists(disk))
@@ -952,8 +1073,41 @@ int cmd_add(int argc, char **argv)
 		}
 		free(ls_out);
 
-		char *add_args[] = {"add", "--", (char *)rel};
-		int git_rc = run_git_quiet(repo, home, NULL, "failed to stage path", 3, add_args);
+		int git_rc = 0;
+		struct stat st;
+		if (lstat(norm, &st) == 0 && S_ISDIR(st.st_mode)) {
+			/* Remove any existing 160000 gitlink entry for norm so files inside can be staged */
+			char *stg_args[] = {"-c", "core.quotePath=false", "ls-files", "--stage", "--", norm};
+			char *stg_out = NULL;
+			if (run_git_argv(repo, home, 1, &stg_out, 6, stg_args) == 0 &&
+			    stg_out && strncmp(stg_out, "160000 ", 7) == 0) {
+				char *rm_gl[] = {"rm", "--cached", "-f", "--sparse", "-q", "--", norm};
+				if (run_git_quiet(repo, home, NULL, "failed to clear submodule entry", 7, rm_gl) != 0)
+					git_rc = 1;
+				keep = 0;
+			}
+			free(stg_out);
+
+			if (git_rc == 0 && keep > 0) {
+				char *u_args[] = {"add", "-u", "--sparse", "--", norm};
+				if (run_git_quiet(repo, home, NULL, "failed to stage path", 5, u_args) != 0)
+					git_rc = 1;
+			}
+			if (git_rc == 0) {
+				struct collected_file *files = NULL;
+				size_t n_files = 0, cap_files = 0;
+				if (collect_non_git_files(norm, &files, &n_files, &cap_files) != 0) {
+					ui_err("failed to scan directory: %s", norm);
+					git_rc = 1;
+				} else if (n_files > 0 && stage_collected_files(repo, home, files, n_files) != 0) {
+					git_rc = 1;
+				}
+				free_collected_files(files, n_files);
+			}
+		} else {
+			char *add_args[] = {"add", "--", norm};
+			git_rc = run_git_quiet(repo, home, NULL, "failed to stage path", 3, add_args);
+		}
 		free(norm);
 		if (git_rc != 0) {
 			rc = RICE_ERR_GENERAL;
@@ -984,12 +1138,98 @@ int cmd_remove(int argc, char **argv)
 	if (rc != RICE_OK)
 		goto out;
 
-	char *rm_args[] = {"rm", "--cached", "-r", "--sparse", "--", norm};
-	int git_rc = run_git_quiet(repo, home, NULL, "failed to untrack path", 6, rm_args);
+	char *rm_args[] = {"rm", "--cached", "-f", "-r", "--sparse", "--", norm};
+	int git_rc = run_git_quiet(repo, home, NULL, "failed to untrack path", 7, rm_args);
 	free(norm);
 	if (git_rc == 0)
 		ui_ok("Untracked %s", argv[0]);
 	rc = (git_rc == 0) ? RICE_OK : RICE_ERR_GENERAL;
+
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+int cmd_discard(int argc, char **argv)
+{
+	if (argc < 1)
+		return ui_err_usage("rice discard <path...>");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *chk[] = {"rev-parse", "--verify", "--quiet", "HEAD"};
+	char *chk_out = NULL;
+	int has_head = (run_git_argv(repo, home, 1, &chk_out, 4, chk) == 0);
+	free(chk_out);
+
+	for (int i = 0; i < argc; i++) {
+		char *norm = NULL;
+		rc = resolve_home_path(argv[i], home, repo, 1, 0, &norm);
+		if (rc != RICE_OK)
+			goto out;
+
+		char *idx_args[] = {"-c", "core.quotePath=false", "ls-files", "--full-name", "--", norm};
+		char *idx_out = NULL;
+		int in_index = (run_git_argv(repo, home, 1, &idx_out, 6, idx_args) == 0 &&
+		                idx_out && idx_out[0] != '\0');
+		free(idx_out);
+
+		int in_head = 0;
+		if (!in_index && has_head) {
+			char *hd_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree",
+			                   "-r", "--name-only", "HEAD", "--", norm};
+			char *hd_out = NULL;
+			in_head = (run_git_argv(repo, home, 1, &hd_out, 9, hd_args) == 0 &&
+			           hd_out && hd_out[0] != '\0');
+			free(hd_out);
+		}
+
+		if (!in_index && !in_head) {
+			ui_err("path is not tracked: %s", argv[i]);
+			free(norm);
+			rc = RICE_ERR_SOURCE;
+			goto out;
+		}
+
+		if (has_head) {
+			char *rst_args[] = {"reset", "-q", "HEAD", "--", norm};
+			if (run_git_quiet(repo, home, NULL, "failed to discard changes", 5, rst_args) != 0) {
+				free(norm);
+				rc = RICE_ERR_GENERAL;
+				goto out;
+			}
+			char *post_out = NULL;
+			if (run_git_argv(repo, home, 1, &post_out, 6, idx_args) == 0 &&
+			    post_out && post_out[0] != '\0') {
+				char **paths = NULL;
+				size_t n_paths = 0;
+				if (split_lines(post_out, &paths, &n_paths) == 0 && n_paths > 0) {
+					if (index_update_skip_worktree(repo, home, paths, n_paths, 1) != 0) {
+						free(paths);
+						free(post_out);
+						free(norm);
+						rc = RICE_ERR_GENERAL;
+						goto out;
+					}
+				}
+				free(paths);
+			}
+			free(post_out);
+		} else {
+			char *rm_args[] = {"rm", "--cached", "-f", "-r", "--sparse", "-q", "--", norm};
+			if (run_git_quiet(repo, home, NULL, "failed to discard changes", 8, rm_args) != 0) {
+				free(norm);
+				rc = RICE_ERR_GENERAL;
+				goto out;
+			}
+		}
+		free(norm);
+	}
+	ui_ok("Discarded %d path(s)", argc);
 
 out:
 	free(home);

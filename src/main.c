@@ -33,6 +33,7 @@ static const struct {
 	{"init", "init", cmd_init},
 	{"a", "add", cmd_add},
 	{"rm", "remove", cmd_remove},
+	{"dis", "discard", cmd_discard},
 	{"ls", "list", cmd_list},
 	{"st", "status", cmd_status},
 	{"d", "diff", cmd_diff},

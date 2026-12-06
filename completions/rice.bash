@@ -3,7 +3,7 @@ _rice() {
     local cur prev cmd
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local all_cmds="init add a remove rm list ls status st diff d push p pull pl switch sw branches br restore rs install i bin doctor help version"
+    local all_cmds="init add a remove rm discard dis list ls status st diff d push p pull pl switch sw branches br restore rs install i bin doctor help version"
 
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$all_cmds -h --help -v --version" -- "$cur"))
@@ -63,7 +63,7 @@ _rice() {
             fi
             return 0
             ;;
-        remove|rm)
+        remove|rm|discard|dis)
             if [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "-h --help" -- "$cur"))
             else

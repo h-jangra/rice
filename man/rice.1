@@ -1,0 +1,271 @@
+.TH RICE 1 "2026-12-06" "rice v0.1.0" "User Commands"
+.SH NAME
+rice \- minimal dotfile, file, and binary manager
+.SH SYNOPSIS
+.B rice
+\fIcommand\fR [\fIargs\fR]
+.br
+.B rice
+[\fB\-h\fR | \fB\-\-help\fR] [\fB\-V\fR | \fB\-\-version\fR]
+.SH DESCRIPTION
+.B rice
+manages dotfiles in a bare Git repository at \fI~/.rice\fR, installs
+files and archives from local paths, GitHub/GitLab/Codeberg URLs, or
+tracked dotfiles, and installs prebuilt binaries into \fI~/.local/bin\fR.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Show compact help (\fB\-h\fR) or full command overview (\fB\-\-help\fR).
+.TP
+.BR \-V ", " \-\-version
+Print the rice version and exit.
+.SH COMMANDS
+.SS Repository
+.TP
+.B rice init [remote] [\-f]
+Creates the ~/.rice bare Git repository. With \-f, backs up and reinitializes an existing repository.
+.RS
+.TP
+.I [remote]
+Optional Git remote URL to set as origin
+.RE
+.RS
+.TP
+.B \-f, \-\-force
+Reinitialize existing repository after backing it up
+.RE
+.TP
+.B rice add <path...> \fR(alias: \fBa\fR)
+Tracks files or directories inside HOME in the ~/.rice repository.
+.RS
+.TP
+.I <path...>
+One or more files or directories inside HOME
+.RE
+.TP
+.B rice remove <path> \fR(alias: \fBrm\fR)
+Stops tracking a file or directory without deleting it from HOME.
+.RS
+.TP
+.I <path>
+Tracked file or directory to untrack
+.RE
+.TP
+.B rice list \fR(alias: \fBls\fR)
+Lists all dotfiles currently tracked in ~/.rice.
+.TP
+.B rice status \fR(alias: \fBst\fR)
+Shows tracked files that are modified, staged, or missing compared to the last commit.
+.TP
+.B rice diff [path] \fR(alias: \fBd\fR)
+Shows uncommitted changes for tracked dotfiles.
+.RS
+.TP
+.I [path]
+Optional tracked path to limit diff output
+.RE
+.TP
+.B rice push \fR(alias: \fBp\fR)
+Stages tracked changes, creates a commit if needed, and pushes to the configured remote.
+.TP
+.B rice pull [\-f] \fR(alias: \fBpl\fR)
+Fetches and integrates updates from the remote repository.
+.RS
+.TP
+.B \-f
+Allow pulling when local uncommitted changes exist
+.RE
+.TP
+.B rice switch [\-c] <branch> \fR(alias: \fBsw\fR)
+Switches the working tree to <branch>. With \-c, creates the branch first.
+.RS
+.TP
+.I <branch>
+Branch to switch to
+.RE
+.RS
+.TP
+.B \-c
+Create the branch if it does not exist
+.RE
+.TP
+.B rice branches [\-a] \fR(alias: \fBbr\fR)
+Lists local branches in ~/.rice, or local and remote branches when \-a is passed.
+.RS
+.TP
+.B \-a, \-\-all
+Fetch and list remote branches as well
+.RE
+.TP
+.B rice restore \fR(alias: \fBrs\fR)
+Restores missing tracked dotfiles from HEAD into HOME while preserving conflicting local files.
+.SS Installation
+.TP
+.B rice install <src> [dest] \fR(alias: \fBi\fR)
+Installs files, directories, or archives from a local path, ~/.rice HEAD, owner/repo shorthand, or URL.
+.RS
+.TP
+.I <src>
+Local path, ~/.rice path, owner/repo[/path], or URL
+.RE
+.RS
+.TP
+.I [dest]
+Destination (default: current directory)
+.RE
+.RS
+.TP
+.B \-e, \-\-edit
+Edit installation manifest before installing
+.RE
+.TP
+.B rice bin <command>
+Installs, lists, or removes prebuilt binaries from GitHub releases, URLs, or local executables.
+.RS
+.TP
+.I <source>
+GitHub repo (owner/repo), release URL, or local binary
+.RE
+.RS
+.TP
+.I [name]
+Optional installed command name
+.RE
+.RS
+.TP
+.B \-\-tag <version>
+Release tag (overrides tag in URL)
+.RE
+.RS
+.TP
+.B \-\-name <name>
+Installed command/manifest name
+.RE
+.SS Utilities
+.TP
+.B rice doctor
+Checks required and optional tools and verifies ~/.rice health.
+.TP
+.B rice help [command]
+Shows top\-level help or detailed help for a specific command.
+.RS
+.TP
+.I [command]
+Command name or alias to inspect
+.RE
+.TP
+.B rice version
+Prints the installed rice version.
+.SH EXAMPLES
+.TP
+.B rice init
+Initialize the dotfile repository
+.TP
+.B rice init git@github.com:user/dotfiles.git
+Initialize the dotfile repository
+.TP
+.B rice add ~/.bashrc ~/.config/nvim
+Track files
+.TP
+.B rice a ~/.zshrc
+Track files
+.TP
+.B rice remove ~/.bashrc
+Untrack files
+.TP
+.B rice rm ~/.config/nvim
+Untrack files
+.TP
+.B rice list
+List tracked files
+.TP
+.B rice ls
+List tracked files
+.TP
+.B rice st
+Show working\-tree changes
+.TP
+.B rice status
+Show working\-tree changes
+.TP
+.B rice diff
+Show differences
+.TP
+.B rice d ~/.bashrc
+Show differences
+.TP
+.B rice push
+Commit and push changes
+.TP
+.B rice p
+Commit and push changes
+.TP
+.B rice pull
+Fetch and integrate remote updates
+.TP
+.B rice pl \-f
+Fetch and integrate remote updates
+.TP
+.B rice switch main
+Switch branch (create with \-c)
+.TP
+.B rice sw \-c feature/login
+Switch branch (create with \-c)
+.TP
+.B rice branches
+List branches (all with \-a)
+.TP
+.B rice br \-a
+List branches (all with \-a)
+.TP
+.B rice restore
+Restore missing tracked files
+.TP
+.B rice rs
+Restore missing tracked files
+.TP
+.B rice i ~/Downloads/theme
+Install files from a path or URL
+.TP
+.B rice i https://github.com/user/repo/tree/main/browser
+Install files from a path or URL
+.TP
+.B rice i \-e https://example.com/fonts.zip
+Install files from a path or URL
+.TP
+.B rice bin sharkdp/bat
+Install/manage a binary
+.TP
+.B rice bin https://github.com/h\-jangra/rice/releases/tag/v0.1.1 rice1
+Install/manage a binary
+.TP
+.B rice bin list
+Install/manage a binary
+.TP
+.B rice doctor
+Check repository health
+.TP
+.B rice help
+Show help (this screen, or per\-command)
+.TP
+.B rice help switch
+Show help (this screen, or per\-command)
+.TP
+.B rice version
+Show version
+.SH FILES
+.TP
+.I ~/.rice
+Bare Git repository storing tracked dotfiles.
+.TP
+.I ~/.local/bin
+Default installation directory for binaries managed by \fBrice bin\fR.
+.TP
+.I ~/.local/share/rice/bins/
+Manifests for binaries installed by \fBrice bin\fR.
+.SH AUTHOR
+Himanshu
+.SH SEE ALSO
+.BR git (1),
+.BR curl (1),
+.BR tar (1)

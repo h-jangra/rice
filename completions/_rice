@@ -1,0 +1,137 @@
+#compdef rice
+
+_rice_commands() {
+    local -a commands
+    commands=(
+        'init:Initialize the dotfile repository'
+        'add:Track files'
+        'a:Alias for add'
+        'remove:Untrack files'
+        'rm:Alias for remove'
+        'list:List tracked files'
+        'ls:Alias for list'
+        'status:Show working-tree changes'
+        'st:Alias for status'
+        'diff:Show differences'
+        'd:Alias for diff'
+        'push:Commit and push changes'
+        'p:Alias for push'
+        'pull:Fetch and integrate remote updates'
+        'pl:Alias for pull'
+        'switch:Switch branch (create with -c)'
+        'sw:Alias for switch'
+        'branches:List branches (all with -a)'
+        'br:Alias for branches'
+        'restore:Restore missing tracked files'
+        'rs:Alias for restore'
+        'install:Install files from a path or URL'
+        'i:Alias for install'
+        'bin:Install/manage a binary'
+        'doctor:Check repository health'
+        'help:Show help (this screen, or per-command)'
+        'version:Show version'
+    )
+    _describe -t commands 'rice command' commands
+}
+
+_rice() {
+    if (( CURRENT == 2 )); then
+        local -a gopts
+        gopts=(
+            '-h:Show compact help'
+            '--help:Show full help'
+            '-V:Show version'
+            '--version:Show version'
+        )
+        _describe -t options 'global option' gopts
+        _rice_commands
+        return
+    fi
+
+    case "$words[2]" in
+        help)
+            if (( CURRENT == 3 )); then
+                _rice_commands
+            fi
+            ;;
+        bin)
+            if (( CURRENT == 3 )); then
+                local -a bsub
+                bsub=('list:List installed binaries' 'remove:Remove an installed binary')
+                _describe -t subcommands 'bin subcommand' bsub
+            fi
+            _arguments \
+                '--tag[Release tag]:version:' \
+                '--name[Installed command name]:name:' \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '*:file:_files'
+            ;;
+        init)
+            _arguments \
+                '(-f --force)'{-f,--force}'[Reinitialize existing repository]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        add|a)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '*:file:_files'
+            ;;
+        remove|rm)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '*:file:_files'
+            ;;
+        list|ls)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        status|st)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        diff|d)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '*:file:_files'
+            ;;
+        push|p)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        pull|pl)
+            _arguments \
+                '-f[Allow pulling with local changes]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        switch|sw)
+            _arguments \
+                '-c[Create branch if missing]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        branches|br)
+            _arguments \
+                '(-a --all)'{-a,--all}'[List remote branches too]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        restore|rs)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        install|i)
+            _arguments \
+                '(-e --edit)'{-e,--edit}'[Edit manifest before installing]' \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '*:file:_files'
+            ;;
+        doctor)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        version)
+            _arguments \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+    esac
+}
+
+_rice "$@"

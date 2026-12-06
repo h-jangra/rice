@@ -93,7 +93,7 @@ Bash, Zsh, and Fish completions are included.
 
 ## Dependencies
 
-**Build:** Clang, Make, Git.
+**Build:** ```clang make git curl tar unzip zstd coreutils```
 
 **Runtime:** Git, curl, tar, unzip, zstd, sha256sum.
 

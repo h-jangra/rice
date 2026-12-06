@@ -1,0 +1,8 @@
+rice
+rice.exe
+dist/
+build/
+build*/
+dist-*/
+root
+root.o

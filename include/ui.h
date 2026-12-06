@@ -1,0 +1,68 @@
+#ifndef UI_H
+#define UI_H
+
+#include <stddef.h>
+#include <stdio.h>
+
+/* ANSI color codes */
+#define UI_CLR_HEAD  "\033[1;36m"
+#define UI_CLR_OK    "\033[32m"
+#define UI_CLR_ERR   "\033[31m"
+#define UI_CLR_WARN  "\033[33m"
+#define UI_CLR_DIM   "\033[2m"
+#define UI_CLR_RESET "\033[0m"
+
+/* Terminal capability detection */
+int ui_is_tty(FILE *stream);
+int ui_use_color(FILE *stream);
+const char *ui_color(FILE *stream, const char *ansi_code);
+int ui_term_width(FILE *stream);
+int ui_term_height(FILE *stream);
+
+/* Print text to out; when out is a TTY and output exceeds its height,
+   page through $PAGER (default "less -FRX"). Piped output is pager-free. */
+void ui_print_paged(FILE *out, const char *text);
+
+/* Standard status messages */
+void ui_ok(const char *fmt, ...);
+void ui_info(const char *fmt, ...);
+void ui_warn(const char *fmt, ...);
+void ui_err(const char *fmt, ...);
+void ui_diag(const char *detail);
+void ui_set_err_quiet(int quiet);
+void ui_summary(const char *fmt, ...);
+int ui_err_usage(const char *usage);
+
+/* Interactive prompts */
+int ui_confirm(const char *message);
+int ui_confirm_tty(const char *message);
+
+/* Aligned tables */
+void ui_table(FILE *out, size_t ncols, const char *const *headers,
+              size_t nrows, const char *const *cells);
+
+/* Progress indicators (no-op animation in non-TTY) */
+struct ui_progress {
+	int active;
+	int is_tty;
+	int is_bar;
+	size_t tick;
+	int last_pct;
+	long long last_draw_ms;
+	char label[64];
+	char target[128];
+};
+
+void ui_spinner_start(struct ui_progress *p, const char *label, const char *target);
+void ui_spinner_tick(struct ui_progress *p);
+void ui_progress_start(struct ui_progress *p, const char *label, const char *target);
+void ui_progress_update(struct ui_progress *p, long long done, long long total);
+void ui_progress_pct(struct ui_progress *p, int pct);
+void ui_progress_finish(struct ui_progress *p, int ok, const char *msg);
+
+/* Command-specific help and usage */
+void ui_print_main_help(void);
+void ui_print_full_help(void);
+int ui_print_cmd_help(const char *cmd);
+
+#endif

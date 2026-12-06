@@ -1,0 +1,2567 @@
+#include "rice.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static int repo_paths(char **home_out, char **repo_out)
+{
+	char *raw_home = get_home();
+	if (!raw_home) {
+		ui_err("HOME is not set");
+		return RICE_ERR_FS;
+	}
+	char *home = path_normalize(raw_home);
+	free(raw_home);
+	if (!home) {
+		ui_err("failed to resolve HOME");
+		return RICE_ERR_FS;
+	}
+	char *repo = path_join(home, ".rice");
+	if (!repo) {
+		free(home);
+		return RICE_ERR_GENERAL;
+	}
+	*home_out = home;
+	*repo_out = repo;
+	return RICE_OK;
+}
+
+/* Run git with --git-dir and --work-tree prepended (mode: 0=tty, 1=capture, 2=quiet). */
+static int run_git_exec(const char *repo, const char *home, int mode, char **out,
+                        const char *spinner_label, const char *target,
+                        int extra_argc, char **extra_argv)
+{
+	char stack_gd[512], stack_wt[512];
+	char *stack_argv[32];
+
+	size_t gd_len = strlen("--git-dir=") + strlen(repo) + 1;
+	size_t wt_len = strlen("--work-tree=") + strlen(home) + 1;
+	char *gd = (gd_len <= sizeof(stack_gd)) ? stack_gd : malloc(gd_len);
+	char *wt = (wt_len <= sizeof(stack_wt)) ? stack_wt : malloc(wt_len);
+	int total = 6 + extra_argc;
+	char **argv = (total <= 32) ? stack_argv : malloc((size_t)total * sizeof(*argv));
+	if (!gd || !wt || !argv) {
+		if (gd != stack_gd) free(gd);
+		if (wt != stack_wt) free(wt);
+		if (argv != stack_argv) free(argv);
+		return -1;
+	}
+	snprintf(gd, gd_len, "--git-dir=%s", repo);
+	snprintf(wt, wt_len, "--work-tree=%s", home);
+
+	argv[0] = "git";
+	argv[1] = "-C";
+	argv[2] = (char *)home;
+	argv[3] = gd;
+	argv[4] = wt;
+	for (int i = 0; i < extra_argc; i++)
+		argv[5 + i] = extra_argv[i];
+	argv[5 + extra_argc] = NULL;
+
+	int rc;
+	if (mode == 1)
+		rc = run_process_capture(argv, out);
+	else if (mode == 2)
+		rc = run_process_spinner(argv, NULL, out, spinner_label, target);
+	else
+		rc = run_process(argv);
+
+	if (gd != stack_gd) free(gd);
+	if (wt != stack_wt) free(wt);
+	if (argv != stack_argv) free(argv);
+	return rc;
+}
+
+static int run_git_argv(const char *repo, const char *home, int capture, char **out,
+                        int extra_argc, char **extra_argv)
+{
+	return run_git_exec(repo, home, capture ? 1 : 0, out, NULL, NULL, extra_argc, extra_argv);
+}
+
+static char *git_read_line(const char *repo, const char *home, int extra_argc, char **extra_argv)
+{
+	char *out = NULL;
+	if (run_git_exec(repo, home, 1, &out, NULL, NULL, extra_argc, extra_argv) != 0 || !out) {
+		free(out);
+		return NULL;
+	}
+	out[strcspn(out, "\r\n")] = '\0';
+	return out;
+}
+
+static int run_git_quiet_target(const char *repo, const char *home, const char *spinner_label,
+                                const char *target, const char *fail_msg,
+                                int extra_argc, char **extra_argv)
+{
+	char *err_out = NULL;
+	int rc = run_git_exec(repo, home, 2, &err_out, spinner_label, target, extra_argc, extra_argv);
+	if (rc != 0 && fail_msg) {
+		ui_err("%s", fail_msg);
+		ui_diag(err_out);
+	}
+	free(err_out);
+	return rc;
+}
+
+static int run_git_quiet(const char *repo, const char *home, const char *spinner_label,
+                         const char *fail_msg, int extra_argc, char **extra_argv)
+{
+	return run_git_quiet_target(repo, home, spinner_label, NULL, fail_msg, extra_argc, extra_argv);
+}
+
+static void unquote_git_path(char *s)
+{
+	size_t len = strlen(s);
+	if (len < 2 || s[0] != '"' || s[len - 1] != '"')
+		return;
+
+	char *w = s;
+	const char *r = s + 1;
+	const char *end = s + len - 1;
+	while (r < end) {
+		if (*r == '\\' && r + 1 < end) {
+			r++;
+			if (*r >= '0' && *r <= '7') {
+				unsigned int val = 0;
+				for (int k = 0; k < 3 && r < end && *r >= '0' && *r <= '7'; k++, r++)
+					val = (val << 3) | (unsigned int)(*r - '0');
+				*w++ = (char)val;
+			} else {
+				switch (*r) {
+				case 'a': *w++ = '\a'; break;
+				case 'b': *w++ = '\b'; break;
+				case 'f': *w++ = '\f'; break;
+				case 'n': *w++ = '\n'; break;
+				case 'r': *w++ = '\r'; break;
+				case 't': *w++ = '\t'; break;
+				case 'v': *w++ = '\v'; break;
+				default:  *w++ = *r; break;
+				}
+				r++;
+			}
+		} else {
+			*w++ = *r++;
+		}
+	}
+	*w = '\0';
+}
+
+static int split_lines(char *text, char ***out_lines, size_t *out_n)
+{
+	size_t cap = 16, n = 0;
+	char **lines = malloc(cap * sizeof(*lines));
+	if (!lines)
+		return -1;
+
+	char *saveptr = NULL;
+	for (char *tok = strtok_r(text, "\n", &saveptr); tok; tok = strtok_r(NULL, "\n", &saveptr)) {
+		if (tok[0] == '\0')
+			continue;
+		if (n == cap) {
+			cap *= 2;
+			char **grown = realloc(lines, cap * sizeof(*lines));
+			if (!grown) {
+				free(lines);
+				return -1;
+			}
+			lines = grown;
+		}
+		unquote_git_path(tok);
+		lines[n++] = tok;
+	}
+	*out_lines = lines;
+	*out_n = n;
+	return 0;
+}
+
+static void free_str_list(char **list, size_t n)
+{
+	if (!list)
+		return;
+	for (size_t i = 0; i < n; i++)
+		free(list[i]);
+	free(list);
+}
+
+static int cmp_str_p(const void *a, const void *b)
+{
+	const char *sa = *(const char *const *)a;
+	const char *sb = *(const char *const *)b;
+	return strcmp(sa, sb);
+}
+
+static int str_list_contains(char *const *sorted, size_t n, const char *key)
+{
+	if (n == 0 || !sorted)
+		return 0;
+	return bsearch(&key, sorted, n, sizeof(*sorted), cmp_str_p) != NULL;
+}
+
+static int index_update_skip_worktree(const char *repo, const char *home,
+                                      char *const *paths, size_t n_paths, int enable)
+{
+	for (size_t off = 0; off < n_paths; off += 64) {
+		size_t chunk = (n_paths - off > 64) ? 64 : (n_paths - off);
+		char *u_args[67];
+		u_args[0] = "update-index";
+		u_args[1] = enable ? "--skip-worktree" : "--no-skip-worktree";
+		u_args[2] = "--";
+		for (size_t k = 0; k < chunk; k++)
+			u_args[3 + k] = paths[off + k];
+		if (run_git_quiet(repo, home, NULL, NULL, (int)(3 + chunk), u_args) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int index_get_paths(const char *repo, const char *home, int want_adopted,
+                           char ***out_paths, size_t *out_n)
+{
+	*out_paths = NULL;
+	*out_n = 0;
+
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-files", "--full-name", "-v"};
+	char *out = NULL;
+	if (run_git_argv(repo, home, 1, &out, 5, ls_args) != 0 || !out) {
+		free(out);
+		return -1;
+	}
+
+	size_t cap = 16, n = 0;
+	char **list = malloc(cap * sizeof(*list));
+	if (!list) {
+		free(out);
+		return -1;
+	}
+
+	char *saveptr = NULL;
+	for (char *line = strtok_r(out, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr)) {
+		if (strlen(line) < 3 || line[1] != ' ')
+			continue;
+		int is_skip = (line[0] == 'S' || line[0] == 's');
+		if ((want_adopted && is_skip) || (!want_adopted && !is_skip))
+			continue;
+		if (n == cap) {
+			cap *= 2;
+			char **grown = realloc(list, cap * sizeof(*list));
+			if (!grown) {
+				free_str_list(list, n);
+				free(out);
+				return -1;
+			}
+			list = grown;
+		}
+		list[n] = rice_strdup(line + 2);
+		if (!list[n]) {
+			free_str_list(list, n);
+			free(out);
+			return -1;
+		}
+		n++;
+	}
+	free(out);
+
+	if (n > 1)
+		qsort(list, n, sizeof(*list), cmp_str_p);
+	*out_paths = list;
+	*out_n = n;
+	return 0;
+}
+
+static int apply_adopted_set(const char *repo, const char *home,
+                             char *const *adopted_sorted, size_t n_adopted)
+{
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-files", "--full-name"};
+	char *out = NULL;
+	if (run_git_argv(repo, home, 1, &out, 4, ls_args) != 0 || !out) {
+		free(out);
+		return -1;
+	}
+
+	char **all = NULL;
+	size_t n_all = 0;
+	if (split_lines(out, &all, &n_all) != 0) {
+		free(out);
+		return -1;
+	}
+
+	size_t n_skip = 0;
+	char **to_skip = malloc((n_all ? n_all : 1) * sizeof(*to_skip));
+	if (!to_skip) {
+		free(all);
+		free(out);
+		return -1;
+	}
+	for (size_t i = 0; i < n_all; i++) {
+		if (!str_list_contains(adopted_sorted, n_adopted, all[i]))
+			to_skip[n_skip++] = all[i];
+	}
+
+	int rc = index_update_skip_worktree(repo, home, to_skip, n_skip, 1);
+	free(to_skip);
+	free(all);
+	free(out);
+	return rc;
+}
+
+static char *skip_ws_tokens(char *s, int n_tokens)
+{
+	for (int i = 0; i < n_tokens; i++) {
+		while (*s && *s != ' ')
+			s++;
+		while (*s == ' ')
+			s++;
+		if (*s == '\0')
+			return NULL;
+	}
+	return s;
+}
+
+static int ensure_adoption_migrated(const char *repo, const char *home)
+{
+	char *chk_args[] = {"config", "--get", "rice.adoptionVersion"};
+	char *ver = NULL;
+	int ver_rc = run_git_argv(repo, home, 1, &ver, 3, chk_args);
+	if (ver_rc == 0 && ver) {
+		ver[strcspn(ver, "\r\n")] = '\0';
+		if (strcmp(ver, "2") == 0) {
+			free(ver);
+			return RICE_OK;
+		}
+		if (strcmp(ver, "1") == 0) {
+			char **skipped = NULL;
+			size_t n_skipped = 0;
+			int got = index_get_paths(repo, home, 0, &skipped, &n_skipped);
+			free_str_list(skipped, n_skipped);
+			if (got == 0 && n_skipped > 0) {
+				free(ver);
+				char *bump[] = {"config", "rice.adoptionVersion", "2"};
+				run_git_quiet(repo, home, NULL, NULL, 3, bump);
+				return RICE_OK;
+			}
+		}
+	}
+	free(ver);
+
+	/* Preserve genuinely staged changes in the index; mark all other index entries skip-worktree */
+	char *st_args[] = {"-c", "core.quotePath=false", "-c", "status.relativePaths=false",
+	                   "status", "--porcelain=v2", "--untracked-files=no"};
+	char *st_out = NULL;
+	if (run_git_argv(repo, home, 1, &st_out, 7, st_args) != 0 || !st_out) {
+		free(st_out);
+		return RICE_ERR_GENERAL;
+	}
+
+	size_t n_staged = 0, cap_staged = 16;
+	char **staged = malloc(cap_staged * sizeof(*staged));
+	if (!staged) {
+		free(st_out);
+		return RICE_ERR_GENERAL;
+	}
+
+	char *saveptr = NULL;
+	for (char *line = strtok_r(st_out, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr)) {
+		if (strlen(line) < 5 || line[2] == '.')
+			continue;
+		char *path = NULL;
+		if (line[0] == '1' && line[1] == ' ') {
+			path = skip_ws_tokens(line, 8);
+		} else if (line[0] == '2' && line[1] == ' ') {
+			path = skip_ws_tokens(line, 9);
+			if (path) {
+				char *tab = strchr(path, '\t');
+				if (tab)
+					*tab = '\0';
+			}
+		} else if (line[0] == 'u' && line[1] == ' ') {
+			path = skip_ws_tokens(line, 10);
+		}
+		if (!path)
+			continue;
+		if (n_staged == cap_staged) {
+			cap_staged *= 2;
+			char **g = realloc(staged, cap_staged * sizeof(*staged));
+			if (!g) {
+				free_str_list(staged, n_staged);
+				free(st_out);
+				return RICE_ERR_GENERAL;
+			}
+			staged = g;
+		}
+		staged[n_staged] = rice_strdup(path);
+		if (!staged[n_staged]) {
+			free_str_list(staged, n_staged);
+			free(st_out);
+			return RICE_ERR_GENERAL;
+		}
+		n_staged++;
+	}
+	free(st_out);
+
+	if (n_staged > 1)
+		qsort(staged, n_staged, sizeof(*staged), cmp_str_p);
+
+	if (apply_adopted_set(repo, home, staged, n_staged) != 0) {
+		free_str_list(staged, n_staged);
+		return RICE_ERR_GENERAL;
+	}
+	free_str_list(staged, n_staged);
+
+	char *set_args[] = {"config", "rice.adoptionVersion", "2"};
+	if (run_git_quiet(repo, home, NULL, "failed to record adoption version", 3, set_args) != 0)
+		return RICE_ERR_GENERAL;
+
+	ui_info("Migrated repository to per-machine adoption (use 'rice add <path>' to adopt files)");
+	return RICE_OK;
+}
+
+static int ensure_repo_exists(const char *repo, const char *home)
+{
+	if (!file_exists(repo)) {
+		ui_err("repository not initialized (run 'rice init')");
+		return RICE_ERR_SOURCE;
+	}
+	char *check[] = {"rev-parse", "--is-inside-work-tree"};
+	char *out = NULL;
+	int rc = run_git_argv(repo, home, 1, &out, 2, check);
+	free(out);
+	if (rc != 0) {
+		ui_err("invalid repository at %s", repo);
+		return RICE_ERR_SOURCE;
+	}
+	return ensure_adoption_migrated(repo, home);
+}
+
+static int open_repo(char **home_out, char **repo_out)
+{
+	int rc = repo_paths(home_out, repo_out);
+	if (rc != RICE_OK)
+		return rc;
+	rc = ensure_repo_exists(*repo_out, *home_out);
+	if (rc != RICE_OK) {
+		free(*home_out);
+		free(*repo_out);
+		*home_out = NULL;
+		*repo_out = NULL;
+	}
+	return rc;
+}
+
+static int resolve_home_path(const char *input, const char *home, const char *repo,
+                             int reject_home_and_repo, int follow_leaf, char **norm_out)
+{
+	if (!input || input[0] == '\0') {
+		ui_err("empty path");
+		return RICE_ERR_ARGS;
+	}
+
+	char *joined = NULL;
+	if (!follow_leaf && path_is_symlink(input)) {
+		const char *slash = strrchr(input, '/');
+		if (slash && slash != input) {
+			size_t plen = (size_t)(slash - input);
+			char *parent = malloc(plen + 1);
+			if (parent) {
+				memcpy(parent, input, plen);
+				parent[plen] = '\0';
+				char *norm_parent = path_normalize(parent);
+				free(parent);
+				if (norm_parent) {
+					joined = path_join(norm_parent, slash + 1);
+					free(norm_parent);
+				}
+			}
+		} else {
+			char *norm_parent = path_normalize(slash ? "/" : ".");
+			if (norm_parent) {
+				joined = path_join(norm_parent, slash ? slash + 1 : input);
+				free(norm_parent);
+			}
+		}
+	} else {
+		joined = path_normalize(input);
+	}
+	if (!joined) {
+		ui_err("invalid path '%s'", input);
+		return RICE_ERR_FS;
+	}
+
+	if (!path_is_within(joined, home)) {
+		ui_err("path '%s' is outside HOME", input);
+		free(joined);
+		return RICE_ERR_ARGS;
+	}
+
+	if (reject_home_and_repo) {
+		if (strcmp(joined, home) == 0) {
+			ui_err("cannot add HOME directory itself");
+			free(joined);
+			return RICE_ERR_ARGS;
+		}
+		if (path_is_within(joined, repo)) {
+			ui_err("cannot add repository directory '%s'", repo);
+			free(joined);
+			return RICE_ERR_ARGS;
+		}
+	}
+
+	*norm_out = joined;
+	return RICE_OK;
+}
+
+static int looks_like_secret(const char *path)
+{
+	const char *base = strrchr(path, '/');
+	base = base ? base + 1 : path;
+
+	if (strcmp(base, ".env") == 0 || strncmp(base, ".env.", 5) == 0)
+		return 1;
+	if (strcmp(base, "id_rsa") == 0 || strcmp(base, "id_ed25519") == 0 ||
+	    strcmp(base, "id_ecdsa") == 0 || strcmp(base, "id_dsa") == 0)
+		return 1;
+	if (strcmp(base, ".netrc") == 0 || strcmp(base, ".npmrc") == 0)
+		return 1;
+
+	size_t len = strlen(base);
+	if ((len > 4 && strcmp(base + len - 4, ".pem") == 0) ||
+	    (len > 4 && strcmp(base + len - 4, ".key") == 0))
+		return 1;
+
+	if (strstr(path, "/.aws/credentials") || strstr(path, "/.config/gcloud/"))
+		return 1;
+
+	return 0;
+}
+
+static char *normalize_remote_url(const char *input)
+{
+	if (!input || input[0] == '\0')
+		return NULL;
+
+	if (strncmp(input, "http://", 7) == 0 || strncmp(input, "https://", 8) == 0 ||
+	    strncmp(input, "ssh://", 6) == 0 || strncmp(input, "git://", 6) == 0 ||
+	    strncmp(input, "file://", 7) == 0 || strncmp(input, "git@", 4) == 0 ||
+	    input[0] == '/' || input[0] == '.' || file_exists(input)) {
+		size_t n = strlen(input) + 1;
+		char *copy = malloc(n);
+		if (copy)
+			memcpy(copy, input, n);
+		return copy;
+	}
+
+	size_t len = strlen(input);
+	while (len > 0 && input[len - 1] == '/')
+		len--;
+
+	int has_dot_git = (len > 4 && strncmp(input + len - 4, ".git", 4) == 0);
+	const char *suffix = has_dot_git ? "" : ".git";
+
+	if (strncmp(input, "github.com/", 11) == 0 ||
+	    strncmp(input, "gitlab.com/", 11) == 0 ||
+	    strncmp(input, "codeberg.org/", 13) == 0) {
+		size_t out_len = strlen("https://") + len + strlen(suffix) + 1;
+		char *out = malloc(out_len);
+		if (out)
+			snprintf(out, out_len, "https://%.*s%s", (int)len, input, suffix);
+		return out;
+	}
+
+	if (strchr(input, '/') != NULL && strchr(input, ':') == NULL) {
+		size_t out_len = strlen("https://github.com/") + len + strlen(suffix) + 1;
+		char *out = malloc(out_len);
+		if (out)
+			snprintf(out, out_len, "https://github.com/%.*s%s", (int)len, input, suffix);
+		return out;
+	}
+
+	size_t n = strlen(input) + 1;
+	char *copy = malloc(n);
+	if (copy)
+		memcpy(copy, input, n);
+	return copy;
+}
+
+static char *detect_remote_default_branch(const char *repo, const char *home)
+{
+	char *ls_args[] = {"ls-remote", "--symref", "origin", "HEAD"};
+	char *out = NULL;
+	if (run_git_argv(repo, home, 1, &out, 4, ls_args) == 0 && out) {
+		const char *prefix = "ref: refs/heads/";
+		char *line = strstr(out, prefix);
+		if (line) {
+			line += strlen(prefix);
+			size_t blen = strcspn(line, "\t\r\n");
+			if (blen > 0) {
+				char *branch = malloc(blen + 1);
+				if (branch) {
+					memcpy(branch, line, blen);
+					branch[blen] = '\0';
+				}
+				free(out);
+				return branch;
+			}
+		}
+	}
+	free(out);
+
+	/* Fallback to main or master if remote ref exists */
+	static const char *const candidates[] = {"main", "master", NULL};
+	for (size_t i = 0; candidates[i]; i++) {
+		char ref[128];
+		snprintf(ref, sizeof(ref), "refs/remotes/origin/%s", candidates[i]);
+		char *chk[] = {"show-ref", "--verify", "--quiet", ref};
+		char *chk_out = NULL;
+		int rc = run_git_argv(repo, home, 1, &chk_out, 4, chk);
+		free(chk_out);
+		if (rc == 0) {
+			size_t n = strlen(candidates[i]) + 1;
+			char *b = malloc(n);
+			if (b)
+				memcpy(b, candidates[i], n);
+			return b;
+		}
+	}
+	return NULL;
+}
+
+static int git_fetch_filtered(const char *repo, const char *home, const char *label,
+                              const char *target, const char *remote_disp,
+                              const char *refspec, int allow_fallback)
+{
+	char *f_args[] = {"fetch", "--filter=blob:none", "--no-tags", "origin", (char *)refspec};
+	char *err_out = NULL;
+	int rc = run_git_exec(repo, home, 2, &err_out, label, target, 5, f_args);
+	int unsupported = (err_out && strstr(err_out, "filtering not recognized") != NULL);
+
+	if (unsupported && allow_fallback) {
+		free(err_out);
+		err_out = NULL;
+		char *fb_args[] = {"fetch", "--no-tags", "origin", (char *)refspec};
+		rc = run_git_exec(repo, home, 2, &err_out, label, target, 4, fb_args);
+		unsupported = 0;
+	}
+
+	if (rc != 0 || unsupported) {
+		if (unsupported) {
+			ui_err("remote '%s' does not support partial-clone filtering",
+			       remote_disp ? remote_disp : "origin");
+		} else {
+			ui_err("failed to fetch from remote '%s'",
+			       remote_disp ? remote_disp : "origin");
+			ui_diag(err_out);
+		}
+		free(err_out);
+		return -1;
+	}
+	free(err_out);
+	return 0;
+}
+
+static int init_repo_at(const char *repo, const char *home, const char *remote)
+{
+	char *init_args[] = {"git", "init", "--bare", (char *)repo, NULL};
+	char *init_out = NULL;
+	if (run_process_spinner(init_args, NULL, &init_out, "Initializing", repo) != 0) {
+		ui_err("failed to initialize bare repository");
+		ui_diag(init_out);
+		free(init_out);
+		return RICE_ERR_GENERAL;
+	}
+	free(init_out);
+
+	char *cfg_wt[] = {"config", "core.worktree", (char *)home};
+	char *cfg_ut[] = {"config", "status.showUntrackedFiles", "no"};
+	char *cfg_push[] = {"config", "push.autoSetupRemote", "true"};
+	char *cfg_adopt[] = {"config", "rice.adoptionVersion", "2"};
+	if (run_git_quiet(repo, home, NULL, "failed to configure repository", 3, cfg_wt) != 0 ||
+	    run_git_quiet(repo, home, NULL, "failed to configure repository", 3, cfg_ut) != 0 ||
+	    run_git_quiet(repo, home, NULL, "failed to configure repository", 3, cfg_push) != 0 ||
+	    run_git_quiet(repo, home, NULL, "failed to configure repository", 3, cfg_adopt) != 0) {
+		rm_rf(repo);
+		return RICE_ERR_GENERAL;
+	}
+
+	if (remote) {
+		char *norm_remote = normalize_remote_url(remote);
+		if (!norm_remote) {
+			rm_rf(repo);
+			return RICE_ERR_GENERAL;
+		}
+
+		char *add_rem[] = {"remote", "add", "origin", norm_remote};
+		char *cfg_prom[] = {"config", "remote.origin.promisor", "true"};
+		char *cfg_filt[] = {"config", "remote.origin.partialclonefilter", "blob:none"};
+		if (run_git_quiet(repo, home, NULL, "failed to configure remote", 4, add_rem) != 0 ||
+		    run_git_quiet(repo, home, NULL, "failed to configure remote", 3, cfg_prom) != 0 ||
+		    run_git_quiet(repo, home, NULL, "failed to configure remote", 3, cfg_filt) != 0) {
+			free(norm_remote);
+			rm_rf(repo);
+			return RICE_ERR_GENERAL;
+		}
+
+		/* Detect default branch before fetching so only that branch is fetched */
+		char *def_branch = detect_remote_default_branch(repo, home);
+		if (def_branch) {
+			char refspec[512];
+			snprintf(refspec, sizeof(refspec), "+refs/heads/%s:refs/remotes/origin/%s",
+			         def_branch, def_branch);
+
+			char *cfg_fetch[] = {"config", "remote.origin.fetch", refspec};
+			if (run_git_quiet(repo, home, NULL, "failed to configure fetch refspec", 3, cfg_fetch) != 0) {
+				free(norm_remote);
+				free(def_branch);
+				rm_rf(repo);
+				return RICE_ERR_GENERAL;
+			}
+
+			if (git_fetch_filtered(repo, home, "Fetching metadata", norm_remote,
+			                       remote, refspec, 0) != 0) {
+				free(norm_remote);
+				free(def_branch);
+				rm_rf(repo);
+				return RICE_ERR_SOURCE;
+			}
+
+			char remote_ref[256], head_ref[256], merge_key[256], remote_key[256], merge_val[256];
+			snprintf(remote_ref, sizeof(remote_ref), "refs/remotes/origin/%s", def_branch);
+			snprintf(head_ref, sizeof(head_ref), "refs/heads/%s", def_branch);
+			snprintf(remote_key, sizeof(remote_key), "branch.%s.remote", def_branch);
+			snprintf(merge_key, sizeof(merge_key), "branch.%s.merge", def_branch);
+			snprintf(merge_val, sizeof(merge_val), "refs/heads/%s", def_branch);
+
+			char *br_args[] = {"branch", "-f", def_branch, remote_ref};
+			char *c_rem[] = {"config", remote_key, "origin"};
+			char *c_mrg[] = {"config", merge_key, merge_val};
+			char *sym_args[] = {"symbolic-ref", "HEAD", head_ref};
+			/* Populate index from HEAD trees (no blobs downloaded) so status doesn't show staged deletions */
+			char *rt_args[] = {"read-tree", "HEAD"};
+
+			run_git_quiet(repo, home, NULL, NULL, 4, br_args);
+			run_git_quiet(repo, home, NULL, NULL, 3, c_rem);
+			run_git_quiet(repo, home, NULL, NULL, 3, c_mrg);
+			run_git_quiet(repo, home, NULL, NULL, 3, sym_args);
+			run_git_quiet(repo, home, NULL, NULL, 2, rt_args);
+			/* Mark inherited remote files inactive until explicitly adopted with rice add */
+			apply_adopted_set(repo, home, NULL, 0);
+			free(def_branch);
+		} else {
+			char *cfg_fetch[] = {"config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"};
+			run_git_quiet(repo, home, NULL, NULL, 3, cfg_fetch);
+		}
+		free(norm_remote);
+	}
+
+	int rc = ensure_repo_exists(repo, home);
+	if (rc != RICE_OK)
+		rm_rf(repo);
+	return rc;
+}
+
+static char *make_backup_path(const char *home, const char *prefix)
+{
+	char *backups = path_join(home, ".local/share/rice/backups");
+	if (!backups || mkdir_p(backups) != 0) {
+		free(backups);
+		return NULL;
+	}
+
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	char ts[32];
+	strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", &tm_now);
+
+	for (int seq = 0; seq < 1000; seq++) {
+		char name[80];
+		if (seq == 0)
+			snprintf(name, sizeof(name), "%s%s", prefix, ts);
+		else
+			snprintf(name, sizeof(name), "%s%s-%d", prefix, ts, seq);
+		char *cand = path_join(backups, name);
+		if (!cand)
+			break;
+		if (!file_exists(cand)) {
+			free(backups);
+			return cand;
+		}
+		free(cand);
+	}
+	free(backups);
+	return NULL;
+}
+
+static int reinit_repo_with_backup(const char *home, const char *repo,
+                                   const char *remote, int force)
+{
+	if (!force) {
+		if (!isatty(STDIN_FILENO)) {
+			ui_err("repository already exists at %s (use --force to reinitialize)", repo);
+			return RICE_ERR_GENERAL;
+		}
+		if (!ui_confirm("Reinitialize repository?"))
+			return RICE_ERR_CANCEL;
+	}
+
+	char *staging = path_join(home, ".rice-tmp-XXXXXX");
+	if (!staging || !mkdtemp(staging)) {
+		free(staging);
+		ui_err("failed to create staging directory");
+		return RICE_ERR_FS;
+	}
+	rmdir(staging);
+
+	int rc = init_repo_at(staging, home, remote);
+	if (rc != RICE_OK) {
+		rm_rf(staging);
+		free(staging);
+		return rc;
+	}
+
+	char *backup_path = make_backup_path(home, "repo-");
+	if (!backup_path) {
+		rm_rf(staging);
+		free(staging);
+		ui_err("failed to prepare backup directory");
+		return RICE_ERR_FS;
+	}
+
+	if (rename(repo, backup_path) != 0) {
+		ui_err("failed to back up existing repository: %s", strerror(errno));
+		rm_rf(staging);
+		free(staging);
+		free(backup_path);
+		return RICE_ERR_FS;
+	}
+
+	if (rename(staging, repo) != 0) {
+		ui_err("failed to activate new repository: %s", strerror(errno));
+		if (rename(backup_path, repo) != 0)
+			ui_err("failed to restore backup from %s", backup_path);
+		rm_rf(staging);
+		free(staging);
+		free(backup_path);
+		return RICE_ERR_FS;
+	}
+
+	ui_info("Backed up previous repository to %s", backup_path);
+	ui_ok("Initialized repository at %s", repo);
+	free(staging);
+	free(backup_path);
+	return RICE_OK;
+}
+
+int cmd_init(int argc, char **argv)
+{
+	const char *remote = NULL;
+	int force = 0;
+	for (int i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
+			force = 1;
+		} else if (argv[i][0] == '-') {
+			ui_err("unknown option '%s'", argv[i]);
+			return RICE_ERR_ARGS;
+		} else if (!remote) {
+			remote = argv[i];
+		} else {
+			return ui_err_usage("rice init [remote] [--force]");
+		}
+	}
+
+	char *home = NULL, *repo = NULL;
+	int rc = repo_paths(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	if (file_exists(repo)) {
+		rc = reinit_repo_with_backup(home, repo, remote, force);
+	} else {
+		rc = init_repo_at(repo, home, remote);
+		if (rc == RICE_OK)
+			ui_ok("Initialized repository at %s", repo);
+	}
+
+	free(home);
+	free(repo);
+	return rc;
+}
+
+static const char *home_relpath(const char *norm, const char *home)
+{
+	size_t hlen = strlen(home);
+	if (hlen == 1 && home[0] == '/')
+		return norm + 1;
+	if (norm[hlen] == '/')
+		return norm + hlen + 1;
+	return norm;
+}
+
+int cmd_add(int argc, char **argv)
+{
+	if (argc < 1)
+		return ui_err_usage("rice add <path...>");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	for (int i = 0; i < argc; i++) {
+		char *norm = NULL;
+		rc = resolve_home_path(argv[i], home, repo, 1, 1, &norm);
+		if (rc != RICE_OK)
+			goto out;
+
+		if (!file_exists(norm)) {
+			ui_err("path does not exist: %s", norm);
+			free(norm);
+			rc = RICE_ERR_FS;
+			goto out;
+		}
+		if (looks_like_secret(norm))
+			ui_warn("'%s' may contain sensitive secrets", norm);
+
+		const char *rel = home_relpath(norm, home);
+		char *ls_args[] = {"-c", "core.quotePath=false", "ls-files", "--full-name", "--", (char *)rel};
+		char *ls_out = NULL;
+		if (run_git_argv(repo, home, 1, &ls_out, 6, ls_args) == 0 && ls_out && ls_out[0] != '\0') {
+			char **unskip = NULL;
+			size_t n_unskip = 0;
+			if (split_lines(ls_out, &unskip, &n_unskip) == 0 && n_unskip > 0) {
+				/* Only adopt entries that exist on disk; keep absent inherited files skip-worktree */
+				size_t keep = 0;
+				for (size_t j = 0; j < n_unskip; j++) {
+					char *disk = path_join(home, unskip[j]);
+					if (disk && file_exists(disk))
+						unskip[keep++] = unskip[j];
+					free(disk);
+				}
+				if (keep > 0)
+					index_update_skip_worktree(repo, home, unskip, keep, 0);
+			}
+			free(unskip);
+		}
+		free(ls_out);
+
+		char *add_args[] = {"add", "--", (char *)rel};
+		int git_rc = run_git_quiet(repo, home, NULL, "failed to stage path", 3, add_args);
+		free(norm);
+		if (git_rc != 0) {
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+	}
+	ui_ok("Added %d path(s)", argc);
+
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+
+int cmd_remove(int argc, char **argv)
+{
+	if (argc != 1)
+		return ui_err_usage("rice remove <path>");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *norm = NULL;
+	rc = resolve_home_path(argv[0], home, repo, 1, 0, &norm);
+	if (rc != RICE_OK)
+		goto out;
+
+	char *rm_args[] = {"rm", "--cached", "-r", "--", norm};
+	int git_rc = run_git_quiet(repo, home, NULL, "failed to untrack path", 5, rm_args);
+	free(norm);
+	if (git_rc == 0)
+		ui_ok("Untracked %s", argv[0]);
+	rc = (git_rc == 0) ? RICE_OK : RICE_ERR_GENERAL;
+
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+
+struct tree_node {
+	char *name;
+	int is_dir;
+	struct tree_node **kids;
+	size_t n, cap;
+};
+
+static void tree_free(struct tree_node *node)
+{
+	for (size_t i = 0; i < node->n; i++)
+		tree_free(node->kids[i]);
+	free(node->kids);
+	free(node->name);
+	free(node);
+}
+
+static struct tree_node *tree_node_new(const char *name, int is_dir)
+{
+	struct tree_node *node = calloc(1, sizeof(*node));
+	if (!node)
+		return NULL;
+	node->name = rice_strdup(name);
+	node->is_dir = is_dir;
+	if (!node->name) {
+		free(node);
+		return NULL;
+	}
+	return node;
+}
+
+static struct tree_node *tree_child(struct tree_node *parent, const char *name, int is_dir)
+{
+	for (size_t i = 0; i < parent->n; i++) {
+		if (strcmp(parent->kids[i]->name, name) == 0) {
+			parent->kids[i]->is_dir |= is_dir;
+			return parent->kids[i];
+		}
+	}
+	struct tree_node *child = tree_node_new(name, is_dir);
+	if (!child)
+		return NULL;
+	if (parent->n == parent->cap) {
+		size_t cap = parent->cap ? parent->cap * 2 : 8;
+		struct tree_node **grown = realloc(parent->kids, cap * sizeof(*grown));
+		if (!grown) {
+			tree_free(child);
+			return NULL;
+		}
+		parent->kids = grown;
+		parent->cap = cap;
+	}
+	parent->kids[parent->n++] = child;
+	return child;
+}
+
+/* Insert a repo-relative path, mutating `path` on component boundaries. */
+static int tree_insert(struct tree_node *root, char *path)
+{
+	char *saveptr = NULL;
+	char *part = strtok_r(path, "/", &saveptr);
+	struct tree_node *node = root;
+	while (part) {
+		char *next = strtok_r(NULL, "/", &saveptr);
+		node = tree_child(node, part, next != NULL);
+		if (!node)
+			return -1;
+		part = next;
+	}
+	return 0;
+}
+
+static int cmp_tree_child(const void *a, const void *b)
+{
+	const struct tree_node *na = *(const struct tree_node *const *)a;
+	const struct tree_node *nb = *(const struct tree_node *const *)b;
+	if (na->is_dir != nb->is_dir)
+		return na->is_dir ? -1 : 1;
+	return strcmp(na->name, nb->name);
+}
+
+static void print_tree_children(FILE *out, const struct tree_node *node, const char *prefix)
+{
+	qsort(node->kids, node->n, sizeof(*node->kids), cmp_tree_child);
+	for (size_t i = 0; i < node->n; i++) {
+		const struct tree_node *kid = node->kids[i];
+		int last = (i + 1 == node->n);
+		const char *connector = last ? "└── " : "├── ";
+		const char *branch = last ? "    " : "│   ";
+
+		fprintf(out, "%s%s%s\n", prefix, connector, kid->name);
+		if (kid->is_dir) {
+			size_t plen = strlen(prefix);
+			size_t elen = strlen(branch);
+			char *next = malloc(plen + elen + 1);
+			if (!next)
+				return;
+			memcpy(next, prefix, plen);
+			memcpy(next + plen, branch, elen + 1);
+			print_tree_children(out, kid, next);
+			free(next);
+		}
+	}
+}
+
+/* Compact tree of repo-relative paths rooted at '~/', directories first. */
+static void print_listed_paths(const char *out)
+{
+	char *copy = rice_strdup(out);
+	if (!copy)
+		return;
+	char **paths = NULL;
+	size_t n = 0;
+	if (split_lines(copy, &paths, &n) != 0) {
+		free(copy);
+		return;
+	}
+
+	struct tree_node *root = tree_node_new("~/", 1);
+	char *buf = NULL;
+	size_t buflen = 0;
+	FILE *mem = root ? open_memstream(&buf, &buflen) : NULL;
+	if (!root || !mem) {
+		free(mem);
+		free(root);
+		free(paths);
+		free(copy);
+		return;
+	}
+
+	for (size_t i = 0; i < n; i++) {
+		if (tree_insert(root, paths[i]) != 0) {
+			fclose(mem);
+			free(buf);
+			tree_free(root);
+			free(paths);
+			free(copy);
+			return;
+		}
+	}
+
+	fprintf(mem, "%s\n", root->name);
+	print_tree_children(mem, root, "");
+	fclose(mem);
+	ui_print_paged(stdout, buf ? buf : "");
+	free(buf);
+	tree_free(root);
+	free(paths);
+	free(copy);
+}
+
+int cmd_list(int argc, char **argv)
+{
+	(void)argv;
+	if (argc != 0)
+		return ui_err_usage("rice list");
+
+	char *home = NULL, *repo = NULL;
+	int rc = repo_paths(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	rc = ensure_repo_exists(repo, home);
+	if (rc == RICE_OK) {
+		char *ls_args[] = {"-c", "core.quotePath=false", "ls-files", "--", ":/"};
+		char *out = NULL;
+		if (run_git_argv(repo, home, 1, &out, 5, ls_args) != 0) {
+			ui_err("failed to list tracked dotfiles");
+			rc = RICE_ERR_GENERAL;
+		} else if (out && out[0] != '\0') {
+			print_listed_paths(out);
+		} else {
+			free(out);
+			out = NULL;
+			char *chk[] = {"rev-parse", "--verify", "--quiet", "HEAD"};
+			char *chk_out = NULL;
+			int has_head = (run_git_argv(repo, home, 1, &chk_out, 4, chk) == 0);
+			free(chk_out);
+			if (has_head) {
+				char *tree_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", "HEAD"};
+				if (run_git_argv(repo, home, 1, &out, 7, tree_args) != 0) {
+					ui_err("failed to list tracked dotfiles");
+					rc = RICE_ERR_GENERAL;
+				} else if (out && out[0] != '\0') {
+					print_listed_paths(out);
+				} else {
+					ui_info("No tracked dotfiles.");
+				}
+			} else {
+				ui_info("No tracked dotfiles.");
+			}
+		}
+		free(out);
+	}
+
+	free(home);
+	free(repo);
+	return rc;
+}
+
+struct str_vec {
+	const char **items;
+	size_t n;
+	size_t cap;
+};
+
+static int str_vec_push(struct str_vec *v, const char *s)
+{
+	if (v->n == v->cap) {
+		size_t next = v->cap ? v->cap * 2 : 16;
+		const char **g = realloc(v->items, next * sizeof(*g));
+		if (!g)
+			return -1;
+		v->items = g;
+		v->cap = next;
+	}
+	v->items[v->n++] = s;
+	return 0;
+}
+
+static void print_status_section(FILE *out, const char *title, const char *clr,
+                                 const char *rst, const struct str_vec *v)
+{
+	if (v->n == 0)
+		return;
+	fprintf(out, "\n%s%s (%zu)%s\n", clr, title, v->n, rst);
+	for (size_t i = 0; i < v->n; i++)
+		fprintf(out, "  %s\n", v->items[i]);
+}
+
+int cmd_status(int argc, char **argv)
+{
+	(void)argv;
+	if (argc != 0)
+		return ui_err_usage("rice status");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *st_args[] = {
+		"-c", "core.quotePath=false", "-c", "status.relativePaths=false",
+		"status", "--porcelain=v2", "--branch", "--untracked-files=no"
+	};
+	char *out = NULL;
+	if (run_git_argv(repo, home, 1, &out, 8, st_args) != 0 || !out) {
+		ui_err("failed to get repository status");
+		free(out);
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	const char *branch = "(unknown)";
+	int has_ab = 0, ahead = 0, behind = 0;
+	struct str_vec added = {0}, modified = {0}, deleted = {0}, renamed = {0};
+
+	char *saveptr = NULL;
+	for (char *line = strtok_r(out, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr)) {
+		if (strncmp(line, "# branch.head ", 14) == 0) {
+			branch = line + 14;
+		} else if (strncmp(line, "# branch.ab ", 12) == 0) {
+			if (sscanf(line + 12, "+%d -%d", &ahead, &behind) == 2)
+				has_ab = 1;
+		} else if (line[0] == '1' && line[1] == ' ' && strlen(line) >= 5) {
+			char x = line[2], y = line[3];
+			char *path = skip_ws_tokens(line, 8);
+			if (!path)
+				continue;
+			int is_del = (x == 'D' || y == 'D');
+			int is_add = (!is_del && x == 'A');
+			int is_mod = (!is_del && !is_add &&
+			              (x == 'M' || y == 'M' || x == 'T' || y == 'T'));
+			if (is_del && str_vec_push(&deleted, path) != 0) {
+				rc = RICE_ERR_GENERAL;
+				break;
+			}
+			if (is_add && str_vec_push(&added, path) != 0) {
+				rc = RICE_ERR_GENERAL;
+				break;
+			}
+			if (is_mod && str_vec_push(&modified, path) != 0) {
+				rc = RICE_ERR_GENERAL;
+				break;
+			}
+		} else if (line[0] == '2' && line[1] == ' ' && strlen(line) >= 5) {
+			char *rc_tok = skip_ws_tokens(line, 8);
+			char *path = skip_ws_tokens(line, 9);
+			if (!rc_tok || !path)
+				continue;
+			char *tab = strchr(path, '\t');
+			if (tab)
+				*tab = '\0';
+			if (str_vec_push(&renamed, path) != 0) {
+				rc = RICE_ERR_GENERAL;
+				break;
+			}
+		} else if (line[0] == 'u' && line[1] == ' ') {
+			char *path = skip_ws_tokens(line, 10);
+			if (!path)
+				continue;
+			if (str_vec_push(&modified, path) != 0) {
+				rc = RICE_ERR_GENERAL;
+				break;
+			}
+		}
+	}
+
+	if (rc == RICE_OK) {
+		const char *h = ui_color(stdout, UI_CLR_HEAD);
+		const char *ok = ui_color(stdout, UI_CLR_OK);
+		const char *warn = ui_color(stdout, UI_CLR_WARN);
+		const char *err = ui_color(stdout, UI_CLR_ERR);
+		const char *dim = ui_color(stdout, UI_CLR_DIM);
+		const char *rst = ui_color(stdout, UI_CLR_RESET);
+
+		char *buf = NULL;
+		size_t buflen = 0;
+		FILE *mem = open_memstream(&buf, &buflen);
+		FILE *dest = mem ? mem : stdout;
+
+		fprintf(dest, "Branch: %s%s%s", h, branch, rst);
+		if (has_ab) {
+			if (ahead == 0 && behind == 0)
+				fprintf(dest, " %s(up to date)%s", dim, rst);
+			else if (ahead > 0 && behind > 0)
+				fprintf(dest, " %s(%d ahead, %d behind)%s", warn, ahead, behind, rst);
+			else if (ahead > 0)
+				fprintf(dest, " %s(%d ahead)%s", warn, ahead, rst);
+			else
+				fprintf(dest, " %s(%d behind)%s", warn, behind, rst);
+		}
+		fputc('\n', dest);
+
+		size_t total_tracked = added.n + modified.n + deleted.n + renamed.n;
+		if (total_tracked == 0) {
+			fprintf(dest, "%s✓%s Clean working tree\n", ok, rst);
+		} else {
+			print_status_section(dest, "Added", ok, rst, &added);
+			print_status_section(dest, "Modified", warn, rst, &modified);
+			print_status_section(dest, "Deleted", err, rst, &deleted);
+			print_status_section(dest, "Renamed", warn, rst, &renamed);
+		}
+
+		if (mem) {
+			fclose(mem);
+			ui_print_paged(stdout, buf ? buf : "");
+			free(buf);
+		}
+	}
+
+	free(added.items);
+	free(modified.items);
+	free(deleted.items);
+	free(renamed.items);
+	free(out);
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+static void print_diff_output(const char *diff_text)
+{
+	if (!diff_text || diff_text[0] == '\0') {
+		ui_info("No changes.");
+		return;
+	}
+	const char *h = ui_color(stdout, UI_CLR_HEAD);
+	const char *ok = ui_color(stdout, UI_CLR_OK);
+	const char *err = ui_color(stdout, UI_CLR_ERR);
+	const char *r = ui_color(stdout, UI_CLR_RESET);
+
+	const char *p = diff_text;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		const char *clr = "";
+		if (strncmp(p, "diff ", 5) == 0 || strncmp(p, "@@", 2) == 0)
+			clr = h;
+		else if (p[0] == '+' && strncmp(p, "+++", 3) != 0)
+			clr = ok;
+		else if (p[0] == '-' && strncmp(p, "---", 3) != 0)
+			clr = err;
+
+		if (clr[0] != '\0')
+			printf("%s%.*s%s\n", clr, (int)len, p, r);
+		else
+			printf("%.*s\n", (int)len, p);
+
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+}
+
+int cmd_diff(int argc, char **argv)
+{
+	if (argc > 1)
+		return ui_err_usage("rice diff [path]");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *norm = NULL;
+	if (argc == 1) {
+		rc = resolve_home_path(argv[0], home, repo, 1, 1, &norm);
+		if (rc != RICE_OK)
+			goto out;
+	}
+
+	char *out = NULL;
+	char *diff_args[] = {"diff", "--no-color", "--", norm};
+	int git_rc = run_git_argv(repo, home, 1, &out, norm ? 4 : 2, diff_args);
+	free(norm);
+	if (git_rc != 0) {
+		ui_err("failed to compute diff");
+		rc = RICE_ERR_GENERAL;
+	} else {
+		print_diff_output(out);
+	}
+	free(out);
+
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+static int has_staged_changes(const char *repo, const char *home, int *out_staged);
+
+int cmd_push(int argc, char **argv)
+{
+	(void)argv;
+	if (argc != 0)
+		return ui_err_usage("rice push");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *add_u[] = {"add", "-u"};
+	if (run_git_quiet(repo, home, NULL, "failed to stage tracked changes", 2, add_u) != 0) {
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	int staged = 0;
+	if (has_staged_changes(repo, home, &staged) != 0) {
+		ui_err("failed to check repository status");
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+	if (staged) {
+		char *ci[] = {"commit", "-m", "rice: update dotfiles"};
+		if (run_git_quiet(repo, home, NULL, "commit failed", 3, ci) != 0) {
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		ui_ok("Committed changes");
+	}
+
+	char *push_args[] = {"push"};
+	if (run_git_quiet_target(repo, home, "Pushing", "origin",
+	                         "push failed (check remote and upstream branch)",
+	                         1, push_args) != 0)
+		rc = RICE_ERR_GENERAL;
+	else
+		ui_ok("Pushed to remote");
+
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+static int is_ancestor(const char *repo, const char *home, const char *anc, const char *desc)
+{
+	char *args[] = {"merge-base", "--is-ancestor", (char *)anc, (char *)desc};
+	char *out = NULL;
+	int rc = run_git_argv(repo, home, 1, &out, 4, args);
+	free(out);
+	return rc == 0;
+}
+
+static int switch_index_to_tree(const char *repo, const char *home, const char *branch)
+{
+	char *index_path = path_join(repo, "index");
+	char *index_bak = path_join(repo, "index.rice-bak");
+	int had_index = (index_path && file_exists(index_path));
+	if (had_index && (!index_bak || copy_file(index_path, index_bak) != 0)) {
+		ui_err("failed to back up repository index");
+		free(index_path);
+		free(index_bak);
+		return RICE_ERR_FS;
+	}
+
+	char **adopted = NULL;
+	size_t n_adopted = 0;
+	if (had_index && index_get_paths(repo, home, 1, &adopted, &n_adopted) != 0) {
+		if (index_bak)
+			unlink(index_bak);
+		free(index_path);
+		free(index_bak);
+		return RICE_ERR_GENERAL;
+	}
+
+	char *rt_args[] = {"read-tree", (char *)branch};
+	int rc = RICE_OK;
+	if (run_git_quiet(repo, home, NULL, "failed to update repository index", 2, rt_args) != 0 ||
+	    apply_adopted_set(repo, home, adopted, n_adopted) != 0) {
+		if (had_index && index_bak && index_path)
+			rename(index_bak, index_path);
+		else if (!had_index && index_path)
+			unlink(index_path);
+		rc = RICE_ERR_GENERAL;
+	} else if (had_index && index_bak) {
+		unlink(index_bak);
+	}
+
+	free_str_list(adopted, n_adopted);
+	free(index_path);
+	free(index_bak);
+	return rc;
+}
+
+static int apply_tree_to_index(const char *repo, const char *home,
+                               const char *local_ref, const char *branch,
+                               const char *new_oid, const char *prev_oid)
+{
+	if (new_oid) {
+		char *upd[] = {"update-ref", (char *)local_ref, (char *)new_oid};
+		if (run_git_quiet(repo, home, NULL, "failed to update branch", 3, upd) != 0)
+			return RICE_ERR_GENERAL;
+	}
+
+	int rc = switch_index_to_tree(repo, home, branch);
+	if (rc != RICE_OK && new_oid && prev_oid) {
+		char *rb[] = {"update-ref", (char *)local_ref, (char *)prev_oid};
+		run_git_quiet(repo, home, NULL, NULL, 3, rb);
+	}
+	return rc;
+}
+
+int cmd_pull(int argc, char **argv)
+{
+	int force = 0;
+	if (argc == 1 && strcmp(argv[0], "-f") == 0) {
+		force = 1;
+	} else if (argc != 0) {
+		return ui_err_usage("rice pull [-f]");
+	}
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *st_args[] = {"status", "--porcelain=v2", "--untracked-files=no"};
+	char *st_out = NULL;
+	if (run_git_argv(repo, home, 1, &st_out, 3, st_args) != 0) {
+		free(st_out);
+		ui_err("failed to check repository status");
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+	int has_changes = (st_out && st_out[0] != '\0');
+	free(st_out);
+
+	if (has_changes && !force) {
+		ui_err("local uncommitted changes exist; commit or discard before pulling");
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	char *br_args[] = {"symbolic-ref", "--short", "HEAD"};
+	char *branch = git_read_line(repo, home, 3, br_args);
+	if (!branch || branch[0] == '\0') {
+		ui_err("cannot pull on detached or unborn HEAD");
+		free(branch);
+		rc = RICE_ERR_SOURCE;
+		goto out;
+	}
+
+	char *up_args[] = {"rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"};
+	char *upstream = git_read_line(repo, home, 4, up_args);
+	if (!upstream || upstream[0] == '\0') {
+		ui_err("no upstream branch configured for '%s'", branch);
+		free(branch);
+		free(upstream);
+		rc = RICE_ERR_SOURCE;
+		goto out;
+	}
+
+	if (git_fetch_filtered(repo, home, "Pulling", "origin", "origin",
+	                       "+refs/heads/*:refs/remotes/origin/*", 1) != 0) {
+		free(branch);
+		free(upstream);
+		rc = RICE_ERR_SOURCE;
+		goto out;
+	}
+
+	if (is_ancestor(repo, home, upstream, "HEAD")) {
+		ui_ok("Already up to date");
+		free(branch);
+		free(upstream);
+		goto out;
+	}
+
+	char local_ref[512];
+	snprintf(local_ref, sizeof(local_ref), "refs/heads/%s", branch);
+	char *prev_oid = git_read_line(repo, home, 2, (char *[]){"rev-parse", "HEAD"});
+	char *up_oid = git_read_line(repo, home, 2, (char *[]){"rev-parse", upstream});
+
+	if (!prev_oid || !up_oid) {
+		ui_err("failed to resolve branch revisions");
+		rc = RICE_ERR_GENERAL;
+	} else if (is_ancestor(repo, home, "HEAD", upstream)) {
+		rc = apply_tree_to_index(repo, home, local_ref, branch, up_oid, prev_oid);
+		if (rc == RICE_OK)
+			ui_ok("Updated from remote");
+	} else {
+		/* Diverged branches: merge in-memory without modifying $HOME */
+		char *mt_args[] = {"merge-tree", "--write-tree", "HEAD", upstream};
+		char *mt_out = NULL;
+		if (run_git_argv(repo, home, 1, &mt_out, 4, mt_args) != 0 || !mt_out || mt_out[0] == '\0') {
+			ui_err("merge conflict integrating '%s' into '%s'", upstream, branch);
+			ui_diag(mt_out);
+			rc = RICE_ERR_GENERAL;
+		} else {
+			mt_out[strcspn(mt_out, "\r\n")] = '\0';
+			char msg[512];
+			snprintf(msg, sizeof(msg), "Merge remote updates into %s", branch);
+			char *ct_args[] = {"commit-tree", mt_out, "-p", prev_oid, "-p", up_oid, "-m", msg};
+			char *merge_oid = git_read_line(repo, home, 8, ct_args);
+			if (!merge_oid || merge_oid[0] == '\0') {
+				ui_err("failed to create merge commit");
+				rc = RICE_ERR_GENERAL;
+			} else {
+				rc = apply_tree_to_index(repo, home, local_ref, branch, merge_oid, prev_oid);
+				if (rc == RICE_OK)
+					ui_ok("Merged updates from remote");
+			}
+			free(merge_oid);
+		}
+		free(mt_out);
+	}
+
+	free(prev_oid);
+	free(up_oid);
+	free(branch);
+	free(upstream);
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+static int ref_exists(const char *repo, const char *home, const char *ref)
+{
+	char *chk[] = {"show-ref", "--verify", "--quiet", (char *)ref};
+	char *out = NULL;
+	int rc = run_git_argv(repo, home, 1, &out, 4, chk);
+	free(out);
+	return rc == 0;
+}
+
+static int fetch_all_remote_refs(const char *repo, const char *home)
+{
+	char *rem_chk[] = {"remote", "get-url", "origin"};
+	char *rem_out = NULL;
+	int has_origin = (run_git_argv(repo, home, 1, &rem_out, 3, rem_chk) == 0);
+	free(rem_out);
+	if (!has_origin)
+		return 0;
+
+	static const char *const refspec = "+refs/heads/*:refs/remotes/origin/*";
+	char *cfg_fetch[] = {"config", "remote.origin.fetch", (char *)refspec};
+	run_git_quiet(repo, home, NULL, NULL, 3, cfg_fetch);
+
+	return git_fetch_filtered(repo, home, "Fetching branches", "origin", "origin", refspec, 1);
+}
+
+static int has_staged_changes(const char *repo, const char *home, int *out_staged)
+{
+	*out_staged = 0;
+	char *st_args[] = {"status", "--porcelain=v2", "--untracked-files=no"};
+	char *st_out = NULL;
+	if (run_git_argv(repo, home, 1, &st_out, 3, st_args) != 0 || !st_out) {
+		free(st_out);
+		return -1;
+	}
+	char *saveptr = NULL;
+	for (char *line = strtok_r(st_out, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr)) {
+		if ((line[0] == '1' || line[0] == '2' || line[0] == 'u') &&
+		    strlen(line) >= 4 && line[2] != '.') {
+			*out_staged = 1;
+			break;
+		}
+	}
+	free(st_out);
+	return 0;
+}
+
+int cmd_switch(int argc, char **argv)
+{
+	int create = 0;
+	const char *branch = NULL;
+	if (argc == 1) {
+		branch = argv[0];
+	} else if (argc == 2 && strcmp(argv[0], "-c") == 0) {
+		create = 1;
+		branch = argv[1];
+	} else {
+		return ui_err_usage("rice switch [-c] <branch>");
+	}
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	if (!create) {
+		int has_staged = 0;
+		if (has_staged_changes(repo, home, &has_staged) != 0) {
+			ui_err("failed to check repository status");
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		if (has_staged) {
+			ui_err("staged changes exist; commit or discard before switching branches");
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+	}
+
+	char local_ref[512];
+	snprintf(local_ref, sizeof(local_ref), "refs/heads/%s", branch);
+
+	if (create) {
+		char *br_args[] = {"branch", (char *)branch};
+		if (run_git_quiet(repo, home, NULL, "failed to create branch", 2, br_args) != 0) {
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		char *sym_args[] = {"symbolic-ref", "HEAD", local_ref};
+		if (run_git_quiet(repo, home, NULL, "failed to update HEAD", 3, sym_args) != 0) {
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		ui_ok("Switched to %s", branch);
+		goto out;
+	}
+
+	int created_from_remote = 0;
+	if (!ref_exists(repo, home, local_ref)) {
+		if (fetch_all_remote_refs(repo, home) != 0) {
+			rc = RICE_ERR_SOURCE;
+			goto out;
+		}
+		char remote_ref[512], remote_short[512];
+		snprintf(remote_ref, sizeof(remote_ref), "refs/remotes/origin/%s", branch);
+		snprintf(remote_short, sizeof(remote_short), "origin/%s", branch);
+		if (!ref_exists(repo, home, remote_ref)) {
+			ui_err("branch '%s' not found locally or on origin", branch);
+			rc = RICE_ERR_SOURCE;
+			goto out;
+		}
+		char *tr_args[] = {"branch", "--track", (char *)branch, remote_short};
+		if (run_git_quiet(repo, home, NULL, "failed to create tracking branch", 4, tr_args) != 0) {
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+		created_from_remote = 1;
+	}
+
+	/* Save previous HEAD and index so we can roll back safely on failure */
+	char *prev_head = NULL;
+	int prev_is_sym = 1;
+	char *sym_get[] = {"symbolic-ref", "HEAD"};
+	if (run_git_argv(repo, home, 1, &prev_head, 2, sym_get) != 0 || !prev_head || prev_head[0] == '\0') {
+		free(prev_head);
+		prev_head = NULL;
+		prev_is_sym = 0;
+		char *rev_get[] = {"rev-parse", "HEAD"};
+		if (run_git_argv(repo, home, 1, &prev_head, 2, rev_get) == 0 && prev_head)
+			prev_head[strcspn(prev_head, "\r\n")] = '\0';
+	} else {
+		prev_head[strcspn(prev_head, "\r\n")] = '\0';
+	}
+
+	char *sym_set[] = {"symbolic-ref", "HEAD", local_ref};
+	if (run_git_quiet(repo, home, NULL, "failed to update HEAD", 3, sym_set) != 0) {
+		if (created_from_remote) {
+			char *del_br[] = {"branch", "-D", (char *)branch};
+			run_git_quiet(repo, home, NULL, NULL, 3, del_br);
+		}
+		free(prev_head);
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	rc = switch_index_to_tree(repo, home, branch);
+	if (rc != RICE_OK) {
+		/* Roll back HEAD and any newly created tracking branch */
+		if (prev_head && prev_head[0] != '\0') {
+			if (prev_is_sym) {
+				char *rb_sym[] = {"symbolic-ref", "HEAD", prev_head};
+				run_git_quiet(repo, home, NULL, NULL, 3, rb_sym);
+			} else {
+				char *rb_oid[] = {"update-ref", "--no-deref", "HEAD", prev_head};
+				run_git_quiet(repo, home, NULL, NULL, 4, rb_oid);
+			}
+		}
+		if (created_from_remote) {
+			char *del_br[] = {"branch", "-D", (char *)branch};
+			run_git_quiet(repo, home, NULL, NULL, 3, del_br);
+		}
+	} else {
+		ui_ok("Switched to %s", branch);
+	}
+
+	free(prev_head);
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+int cmd_branches(int argc, char **argv)
+{
+	int all = 0;
+	if (argc == 1 && (strcmp(argv[0], "-a") == 0 || strcmp(argv[0], "--all") == 0)) {
+		all = 1;
+	} else if (argc != 0) {
+		return ui_err_usage("rice branches [-a|--all]");
+	}
+
+	char *home = NULL, *repo = NULL;
+	int rc = repo_paths(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	rc = ensure_repo_exists(repo, home);
+	if (rc == RICE_OK) {
+		if (all && fetch_all_remote_refs(repo, home) != 0) {
+			rc = RICE_ERR_GENERAL;
+			goto out;
+		}
+
+		char *fmt = "--format=%(HEAD)\t%(refname)\t%(refname:short)\t%(upstream:short)\t%(symref)";
+		char *out = NULL;
+		int git_rc;
+		if (all) {
+			char *br_args[] = {"for-each-ref", fmt, "refs/heads", "refs/remotes/origin"};
+			git_rc = run_git_argv(repo, home, 1, &out, 4, br_args);
+		} else {
+			char *br_args[] = {"for-each-ref", fmt, "refs/heads"};
+			git_rc = run_git_argv(repo, home, 1, &out, 3, br_args);
+		}
+		if (git_rc != 0 || !out) {
+			ui_err("failed to list branches");
+			rc = RICE_ERR_GENERAL;
+		} else {
+			size_t nrows = 0, cap = 16;
+			const char **cells = malloc(cap * 3 * sizeof(*cells));
+			if (!cells) {
+				rc = RICE_ERR_GENERAL;
+			} else {
+				char *saveptr = NULL;
+				for (char *line = strtok_r(out, "\n", &saveptr); line;
+				     line = strtok_r(NULL, "\n", &saveptr)) {
+					char *t1 = strchr(line, '\t');
+					char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+					char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
+					char *t4 = t3 ? strchr(t3 + 1, '\t') : NULL;
+					if (!t1 || !t2 || !t3 || !t4)
+						continue;
+					*t1++ = '\0';
+					*t2++ = '\0';
+					*t3++ = '\0';
+					*t4++ = '\0';
+
+					/* Skip symbolic refs (origin/HEAD) and bare remote name 'origin' */
+					if (t4[0] != '\0' || strcmp(t2, "origin") == 0 ||
+					    strcmp(t2, "origin/HEAD") == 0)
+						continue;
+
+					/* Deduplicate by branch name */
+					int dup = 0;
+					for (size_t i = 0; i < nrows; i++) {
+						if (strcmp(cells[i * 3 + 1], t2) == 0) {
+							dup = 1;
+							break;
+						}
+					}
+					if (dup)
+						continue;
+
+					if (nrows == cap) {
+						cap *= 2;
+						const char **grown = realloc(cells, cap * 3 * sizeof(*cells));
+						if (!grown) {
+							rc = RICE_ERR_GENERAL;
+							break;
+						}
+						cells = grown;
+					}
+					cells[nrows * 3 + 0] = (line[0] == '*') ? "*" : "";
+					cells[nrows * 3 + 1] = t2;
+					cells[nrows * 3 + 2] = (t3[0] != '\0') ? t3 : "-";
+					nrows++;
+				}
+				if (rc == RICE_OK) {
+					if (nrows == 0) {
+						ui_info("No branches.");
+					} else {
+						const char *headers[] = {"", "BRANCH", "UPSTREAM"};
+						ui_table(stdout, 3, headers, nrows, cells);
+					}
+				}
+				free(cells);
+			}
+		}
+		free(out);
+	}
+
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+int cmd_discard(int argc, char **argv)
+{
+	int force = 0;
+	const char **inputs = malloc((size_t)(argc + 1) * sizeof(*inputs));
+	if (!inputs)
+		return RICE_ERR_GENERAL;
+	int n_inputs = 0;
+
+	for (int i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "-f") == 0)
+			force = 1;
+		else
+			inputs[n_inputs++] = argv[i];
+	}
+
+	char *home = NULL, *repo = NULL;
+	int rc = repo_paths(&home, &repo);
+	if (rc != RICE_OK) {
+		free(inputs);
+		return rc;
+	}
+
+	rc = ensure_repo_exists(repo, home);
+	if (rc != RICE_OK)
+		goto out;
+
+	if (n_inputs == 0) {
+		if (!force && !ui_confirm("Discard all uncommitted tracked changes?")) {
+			rc = RICE_ERR_CANCEL;
+			goto out;
+		}
+		char *co_args[] = {"checkout", "--", home};
+		if (run_git_quiet(repo, home, NULL, "failed to discard changes", 3, co_args) != 0)
+			rc = RICE_ERR_GENERAL;
+		else
+			ui_ok("Discarded changes");
+		goto out;
+	}
+
+	for (int i = 0; i < n_inputs; i++) {
+		char *norm = NULL;
+		rc = resolve_home_path(inputs[i], home, repo, 1, 0, &norm);
+		if (rc != RICE_OK)
+			goto out;
+
+		if (!force) {
+			char prompt[512];
+			snprintf(prompt, sizeof(prompt), "Discard changes to '%s'?", norm);
+			if (!ui_confirm(prompt)) {
+				free(norm);
+				rc = RICE_ERR_CANCEL;
+				goto out;
+			}
+		}
+
+		char *ls_args[] = {"ls-files", "--error-unmatch", "--", norm};
+		char *ls_out = NULL;
+		int tracked = (run_git_argv(repo, home, 1, &ls_out, 4, ls_args) == 0);
+		free(ls_out);
+
+		if (tracked) {
+			char *co_args[] = {"checkout", "--", norm};
+			if (run_git_quiet(repo, home, NULL, "failed to discard changes", 3, co_args) != 0) {
+				free(norm);
+				rc = RICE_ERR_GENERAL;
+				goto out;
+			}
+		} else {
+			struct stat st;
+			if (lstat(norm, &st) != 0) {
+				ui_err("path does not exist: %s", norm);
+				free(norm);
+				rc = RICE_ERR_FS;
+				goto out;
+			}
+			if (S_ISDIR(st.st_mode)) {
+				ui_err("refusing to recursively delete untracked directory: %s", norm);
+				free(norm);
+				rc = RICE_ERR_FS;
+				goto out;
+			}
+			if (unlink(norm) != 0) {
+				ui_err("failed to remove '%s': %s", norm, strerror(errno));
+				free(norm);
+				rc = RICE_ERR_FS;
+				goto out;
+			}
+		}
+		free(norm);
+	}
+	ui_ok("Discarded %d path(s)", n_inputs);
+
+out:
+	free(inputs);
+	free(home);
+	free(repo);
+	return rc;
+}
+
+struct head_oid_entry {
+	const char *path;
+	const char *oid;
+};
+
+struct existing_target {
+	const char *rel;
+	char *norm;
+	const char *head_oid;
+};
+
+static const char *find_head_oid(const struct head_oid_entry *entries, size_t n, const char *rel)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (strcmp(entries[i].path, rel) == 0)
+			return entries[i].oid;
+	}
+	return NULL;
+}
+
+static int restore_file_list(const char *home, const char *repo,
+                             char **files, size_t n_files)
+{
+	if (n_files == 0)
+		return RICE_OK;
+
+	/* Batch-fetch all HEAD blob OIDs in one Git process */
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "-r", "HEAD"};
+	char *tree_raw = NULL;
+	if (run_git_argv(repo, home, 1, &tree_raw, 5, ls_args) != 0 || !tree_raw) {
+		free(tree_raw);
+		ui_err("failed to inspect HEAD tree");
+		return RICE_ERR_SOURCE;
+	}
+
+	size_t n_head = 0, cap_head = 16;
+	struct head_oid_entry *head_entries = malloc(cap_head * sizeof(*head_entries));
+	char **conflicts = calloc(n_files, sizeof(*conflicts));
+	char **missing = calloc(n_files, sizeof(*missing));
+	struct existing_target *existing = calloc(n_files, sizeof(*existing));
+	if (!head_entries || !conflicts || !missing || !existing) {
+		free(head_entries);
+		free(conflicts);
+		free(missing);
+		free(existing);
+		free(tree_raw);
+		return RICE_ERR_GENERAL;
+	}
+
+	char *saveptr = NULL;
+	for (char *line = strtok_r(tree_raw, "\n", &saveptr); line;
+	     line = strtok_r(NULL, "\n", &saveptr)) {
+		char *tab = strchr(line, '\t');
+		if (!tab)
+			continue;
+		*tab++ = '\0';
+		char *oid = skip_ws_tokens(line, 2);
+		if (!oid)
+			continue;
+		if (n_head == cap_head) {
+			cap_head *= 2;
+			struct head_oid_entry *g = realloc(head_entries, cap_head * sizeof(*head_entries));
+			if (!g) {
+				free(head_entries);
+				free(conflicts);
+				free(missing);
+				free(existing);
+				free(tree_raw);
+				return RICE_ERR_GENERAL;
+			}
+			head_entries = g;
+		}
+		unquote_git_path(tab);
+		head_entries[n_head].path = tab;
+		head_entries[n_head].oid = oid;
+		n_head++;
+	}
+
+	int rc = RICE_OK;
+	size_t n_conflicts = 0, n_missing = 0, n_existing = 0;
+
+	for (size_t i = 0; i < n_files; i++) {
+		char *rel = files[i];
+		const char *h_oid = find_head_oid(head_entries, n_head, rel);
+		if (!h_oid) {
+			ui_err("'%s' not found in HEAD", rel);
+			rc = RICE_ERR_SOURCE;
+			goto cleanup;
+		}
+
+		char *dst = path_join(home, rel);
+		if (!dst) {
+			rc = RICE_ERR_GENERAL;
+			goto cleanup;
+		}
+
+		/* Normalize parent directory only so symlinks on disk are checked directly with lstat */
+		const char *slash = strrchr(dst, '/');
+		char *norm_parent = NULL;
+		if (slash && slash != dst) {
+			size_t plen = (size_t)(slash - dst);
+			char *parent = malloc(plen + 1);
+			if (parent) {
+				memcpy(parent, dst, plen);
+				parent[plen] = '\0';
+				norm_parent = path_normalize(parent);
+				free(parent);
+			}
+		} else {
+			norm_parent = rice_strdup(home);
+		}
+		if (!norm_parent || !path_is_within(norm_parent, home)) {
+			free(norm_parent);
+			free(dst);
+			ui_err("refusing to restore '%s' outside HOME", rel);
+			rc = RICE_ERR_FS;
+			goto cleanup;
+		}
+		free(norm_parent);
+
+		struct stat st;
+		if (lstat(dst, &st) != 0) {
+			if (errno != ENOENT) {
+				ui_err("cannot access '%s': %s", dst, strerror(errno));
+				free(dst);
+				rc = RICE_ERR_FS;
+				goto cleanup;
+			}
+			free(dst);
+			missing[n_missing++] = rel;
+			continue;
+		}
+
+		/* Preserve any existing symlink, directory, or non-regular file as a conflict */
+		if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+			conflicts[n_conflicts++] = rice_strdup(rel);
+			free(dst);
+			if (!conflicts[n_conflicts - 1]) {
+				n_conflicts--;
+				rc = RICE_ERR_GENERAL;
+				goto cleanup;
+			}
+			continue;
+		}
+		if (access(dst, R_OK) != 0) {
+			ui_err("permission denied reading '%s'", dst);
+			free(dst);
+			rc = RICE_ERR_FS;
+			goto cleanup;
+		}
+
+		existing[n_existing].rel = rel;
+		existing[n_existing].norm = dst;
+		existing[n_existing].head_oid = h_oid;
+		n_existing++;
+	}
+
+	/* Batch-hash existing files in chunks of 64 to avoid per-file Git forks */
+	for (size_t off = 0; off < n_existing; off += 64) {
+		size_t chunk = (n_existing - off > 64) ? 64 : (n_existing - off);
+		char *h_args[65];
+		h_args[0] = "hash-object";
+		for (size_t k = 0; k < chunk; k++)
+			h_args[1 + k] = existing[off + k].norm;
+
+		char *hash_out = NULL;
+		if (run_git_argv(repo, home, 1, &hash_out, (int)(1 + chunk), h_args) != 0 || !hash_out) {
+			free(hash_out);
+			ui_err("failed to hash existing files");
+			rc = RICE_ERR_FS;
+			goto cleanup;
+		}
+
+		char *hsave = NULL;
+		char *hline = strtok_r(hash_out, "\n", &hsave);
+		for (size_t k = 0; k < chunk; k++) {
+			if (!hline) {
+				free(hash_out);
+				ui_err("unexpected hash-object output");
+				rc = RICE_ERR_FS;
+				goto cleanup;
+			}
+			hline[strcspn(hline, "\r")] = '\0';
+			if (strcmp(hline, existing[off + k].head_oid) != 0) {
+				conflicts[n_conflicts] = rice_strdup(existing[off + k].rel);
+				if (!conflicts[n_conflicts]) {
+					free(hash_out);
+					rc = RICE_ERR_GENERAL;
+					goto cleanup;
+				}
+				n_conflicts++;
+			}
+			hline = strtok_r(NULL, "\n", &hsave);
+		}
+		free(hash_out);
+	}
+
+	if (n_missing > 0) {
+		/* Restore only verified-missing files without -f */
+		char **co_args = calloc(3 + n_missing, sizeof(*co_args));
+		if (!co_args) {
+			rc = RICE_ERR_GENERAL;
+			goto cleanup;
+		}
+		co_args[0] = "checkout";
+		co_args[1] = "HEAD";
+		co_args[2] = "--";
+		for (size_t i = 0; i < n_missing; i++) {
+			co_args[3 + i] = path_join(home, missing[i]);
+			if (!co_args[3 + i]) {
+				for (size_t j = 0; j < i; j++)
+					free(co_args[3 + j]);
+				free(co_args);
+				rc = RICE_ERR_GENERAL;
+				goto cleanup;
+			}
+		}
+
+		char **all_skipped = NULL;
+		size_t n_skipped = 0;
+		char **restore_skipped = calloc(n_missing, sizeof(*restore_skipped));
+		size_t n_restore_skipped = 0;
+		if (restore_skipped && index_get_paths(repo, home, 0, &all_skipped, &n_skipped) == 0 && n_skipped > 0) {
+			for (size_t i = 0; i < n_missing; i++) {
+				if (str_list_contains(all_skipped, n_skipped, missing[i]))
+					restore_skipped[n_restore_skipped++] = missing[i];
+			}
+			if (n_restore_skipped > 0)
+				index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 0);
+		}
+
+		if (run_git_quiet(repo, home, "Restoring", "restore failed",
+		                  (int)(3 + n_missing), co_args) != 0) {
+			if (n_restore_skipped > 0)
+				index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 1);
+			rc = RICE_ERR_GENERAL;
+		}
+		free(restore_skipped);
+		free_str_list(all_skipped, n_skipped);
+		for (size_t i = 0; i < n_missing; i++)
+			free(co_args[3 + i]);
+		free(co_args);
+		if (rc != RICE_OK)
+			goto cleanup;
+	}
+
+	if (n_conflicts > 0) {
+		ui_warn("conflicting files in HOME (preserved):");
+		for (size_t i = 0; i < n_conflicts; i++)
+			fprintf(stderr, "  %s\n", conflicts[i]);
+		rc = RICE_ERR_GENERAL;
+	}
+
+cleanup:
+	for (size_t i = 0; i < n_existing; i++)
+		free(existing[i].norm);
+	free(existing);
+	free(missing);
+	for (size_t i = 0; i < n_conflicts; i++)
+		free(conflicts[i]);
+	free(conflicts);
+	free(head_entries);
+	free(tree_raw);
+	return rc;
+}
+
+int cmd_restore(int argc, char **argv)
+{
+	(void)argv;
+	if (argc != 0)
+		return ui_err_usage("rice restore");
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", "HEAD"};
+	char *tree_out = NULL;
+	if (run_git_argv(repo, home, 1, &tree_out, 7, ls_args) != 0 || !tree_out) {
+		ui_err("nothing to restore (HEAD not found)");
+		free(tree_out);
+		rc = RICE_ERR_SOURCE;
+		goto out;
+	}
+
+	char **files = NULL;
+	size_t n_files = 0;
+	if (split_lines(tree_out, &files, &n_files) != 0) {
+		free(tree_out);
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	rc = restore_file_list(home, repo, files, n_files);
+	if (rc == RICE_OK)
+		ui_ok("Restored dotfiles");
+
+	free(files);
+	free(tree_out);
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+/* Basename stem: strip one trailing extension; dotfiles without extension keep full name. */
+static int base_stem_equals(const char *base, const char *name)
+{
+	const char *dot = strrchr(base, '.');
+	if (!dot || dot == base || dot[1] == '\0')
+		return 0;
+	size_t stem_len = (size_t)(dot - base);
+	return strlen(name) == stem_len && strncmp(base, name, stem_len) == 0;
+}
+
+/* Collect entries matching name by basename (want_stem=0) or by basename stem (want_stem=1),
+   skipping entries nested inside an already-matched directory. Returns count. */
+static size_t collect_matches(char *const *entries, size_t n_entries, const char *name,
+                              int want_stem, char **matches)
+{
+	size_t n_matches = 0;
+	for (size_t i = 0; i < n_entries; i++) {
+		const char *entry = entries[i];
+		const char *slash = strrchr(entry, '/');
+		const char *base = slash ? slash + 1 : entry;
+		int hit = (strcmp(base, name) == 0) || (want_stem && base_stem_equals(base, name));
+		if (!hit)
+			continue;
+
+		int nested = 0;
+		for (size_t j = 0; j < n_matches; j++) {
+			size_t plen = strlen(matches[j]);
+			if (strncmp(entry, matches[j], plen) == 0 && entry[plen] == '/') {
+				nested = 1;
+				break;
+			}
+		}
+		if (nested)
+			continue;
+
+		matches[n_matches++] = (char *)entry;
+	}
+	return n_matches;
+}
+
+int repo_install_package(const char *name)
+{
+	if (!name || name[0] == '\0')
+		return RICE_ERR_ARGS;
+
+	char *home = NULL, *repo = NULL;
+	int rc = open_repo(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "-t", "--name-only", "HEAD"};
+	char *tree_out = NULL;
+	if (run_git_argv(repo, home, 1, &tree_out, 8, ls_args) != 0 || !tree_out) {
+		ui_err("bare repository has no commits on HEAD");
+		free(tree_out);
+		rc = RICE_ERR_SOURCE;
+		goto out;
+	}
+
+	char **all_entries = NULL;
+	size_t n_entries = 0;
+	if (split_lines(tree_out, &all_entries, &n_entries) != 0) {
+		free(tree_out);
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	/* Exact filename match wins; otherwise extensionless match on a unique stem.
+	   Never guess among multiple matches. */
+	size_t mcap = n_entries ? n_entries : 1;
+	char **matches = malloc(mcap * sizeof(*matches));
+	if (!matches) {
+		free(all_entries);
+		free(tree_out);
+		rc = RICE_ERR_GENERAL;
+		goto out;
+	}
+
+	size_t n_matches = collect_matches(all_entries, n_entries, name, 0, matches);
+	if (n_matches == 0)
+		n_matches = collect_matches(all_entries, n_entries, name, 1, matches);
+
+	if (n_matches == 0) {
+		ui_err("'%s' not found in bare repository", name);
+		rc = RICE_ERR_SOURCE;
+		goto free_matches;
+	}
+
+	if (n_matches > 1) {
+		ui_err("ambiguous name '%s': %zu matches:", name, n_matches);
+		for (size_t j = 0; j < n_matches; j++)
+			fprintf(stderr, "  %s\n", matches[j]);
+		rc = RICE_ERR_ARGS;
+		goto free_matches;
+	}
+
+	const char *selected = matches[0];
+
+	size_t top_len = strlen(":/") + strlen(selected) + 1;
+	char *top_spec = malloc(top_len);
+	if (!top_spec) {
+		rc = RICE_ERR_GENERAL;
+		goto free_matches;
+	}
+	snprintf(top_spec, top_len, ":/%s", selected);
+	char *sub_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", "HEAD", "--", top_spec};
+	char *sub_out = NULL;
+	int sub_rc = run_git_argv(repo, home, 1, &sub_out, 9, sub_args);
+	free(top_spec);
+	if (sub_rc != 0 || !sub_out) {
+		free(sub_out);
+		rc = RICE_ERR_SOURCE;
+		goto free_matches;
+	}
+
+	char **files = NULL;
+	size_t n_files = 0;
+	if (split_lines(sub_out, &files, &n_files) != 0 || n_files == 0) {
+		free(files);
+		free(sub_out);
+		rc = RICE_ERR_SOURCE;
+		goto free_matches;
+	}
+
+	rc = restore_file_list(home, repo, files, n_files);
+	if (rc == RICE_OK)
+		ui_ok("Installed %zu file(s) from repository (%s)", n_files, selected);
+
+	free(files);
+	free(sub_out);
+
+free_matches:
+	free(matches);
+	free(all_entries);
+	free(tree_out);
+out:
+	free(home);
+	free(repo);
+	return rc;
+}
+
+int cmd_doctor(int argc, char **argv)
+{
+	(void)argv;
+	if (argc != 0)
+		return ui_err_usage("rice doctor");
+
+	int has_git = tool_exists("git");
+	int has_curl = tool_exists("curl");
+	int has_tar = tool_exists("tar");
+	int has_unzip = tool_exists("unzip");
+	int has_zstd = tool_exists("zstd");
+	int has_sha256 = tool_exists("sha256sum");
+
+	const char *tool_headers[] = {"TOOL", "ROLE", "STATUS", "NOTES"};
+	const char *tool_cells[] = {
+		"git", "required", has_git ? "ok" : "MISSING", "",
+		"curl", "optional", has_curl ? "ok" : "missing", has_curl ? "" : "needed for remote URLs",
+		"tar", "optional", has_tar ? "ok" : "missing", has_tar ? "" : "needed for .tar.*",
+		"unzip", "optional", has_unzip ? "ok" : "missing", has_unzip ? "" : "needed for .zip",
+		"zstd", "optional", has_zstd ? "ok" : "missing", has_zstd ? "" : "needed for .tar.zst",
+		"sha256sum", "optional", has_sha256 ? "ok" : "missing", has_sha256 ? "" : "needed for rice bin"
+	};
+	ui_table(stdout, 4, tool_headers, 6, tool_cells);
+
+	if (!has_git)
+		return RICE_ERR_DEP;
+
+	char *home = NULL, *repo = NULL;
+	int rc = repo_paths(&home, &repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	int exists = file_exists(repo);
+	char *wt_out = NULL, *br_out = NULL, *rem_out = NULL;
+	const char *branch_val = "(n/a)";
+	const char *remote_val = "(none)";
+	const char *perm_val = "(n/a)";
+
+	if (exists) {
+		rc = ensure_repo_exists(repo, home);
+		if (rc == RICE_OK) {
+			char *wt_args[] = {"config", "--get", "core.worktree"};
+			run_git_argv(repo, home, 1, &wt_out, 3, wt_args);
+			if (wt_out)
+				wt_out[strcspn(wt_out, "\n")] = '\0';
+
+			char *br_args[] = {"symbolic-ref", "--short", "HEAD"};
+			if (run_git_argv(repo, home, 1, &br_out, 3, br_args) == 0 && br_out) {
+				br_out[strcspn(br_out, "\n")] = '\0';
+				branch_val = br_out;
+			} else {
+				branch_val = "(detached or unborn)";
+			}
+
+			char *rem_args[] = {"remote"};
+			run_git_argv(repo, home, 1, &rem_out, 1, rem_args);
+			if (rem_out && rem_out[0] != '\0') {
+				rem_out[strcspn(rem_out, "\n")] = '\0';
+				remote_val = rem_out;
+			}
+
+			perm_val = (access(repo, R_OK | W_OK | X_OK) == 0) ? "ok" : "insufficient";
+		}
+	} else {
+		rc = RICE_ERR_SOURCE;
+	}
+
+	putc('\n', stdout);
+	const char *repo_headers[] = {"REPOSITORY", "VALUE"};
+	const char *repo_cells[] = {
+		"HOME", home,
+		"repo", repo,
+		"state", exists ? "exists" : "not initialized",
+		"worktree", (wt_out && wt_out[0]) ? wt_out : "(unset)",
+		"branch", branch_val,
+		"remote", remote_val,
+		"permissions", perm_val
+	};
+	ui_table(stdout, 2, repo_headers, 7, repo_cells);
+
+	free(wt_out);
+	free(br_out);
+	free(rem_out);
+	free(home);
+	free(repo);
+	return rc;
+}

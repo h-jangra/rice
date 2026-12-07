@@ -351,10 +351,33 @@ int main(void)
 		assert(run_process((char *[]){"git", "--git-dir", remote, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
 		assert(run_process((char *[]){"git", "--git-dir", remote, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
 
-		/* Invalid -r invocations */
+		/* Invalid -r / -b invocations */
 		assert(run_process((char *[]){"./rice", "restore", "-r", NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-r", remote, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "extra", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "restore", "-b", "main", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-b", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-b", "no-such-branch", NULL}) == RICE_ERR_SOURCE);
+
+		/* Push a secondary branch 'alt' to remote and restore from it with -b */
+		char *alt_seed = path_join(ext_home, "alt_seed");
+		char alt_cmd[2048];
+		snprintf(alt_cmd, sizeof(alt_cmd),
+		         "git clone '%s' '%s' && git -C '%s' checkout -b alt && "
+		         "git -C '%s' config user.name T && git -C '%s' config user.email t@e.com && "
+		         "printf 'from-alt\\n' > '%s/.alt_only' && "
+		         "git -C '%s' add .alt_only && git -C '%s' commit -m alt && "
+		         "git -C '%s' push origin alt",
+		         remote, alt_seed, alt_seed, alt_seed, alt_seed, alt_seed, alt_seed, alt_seed, alt_seed);
+		assert(run_process((char *[]){"sh", "-c", alt_cmd, NULL}) == 0);
+		rm_rf_test(alt_seed);
+		free(alt_seed);
+		char *ext_alt = path_join(ext_home, ".alt_only");
+		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-b", "alt", NULL}) == RICE_OK);
+		read_text(ext_alt, buf, sizeof(buf));
+		assert(strcmp(buf, "from-alt\n") == 0);
+		unlink(ext_alt);
+		free(ext_alt);
 
 		/* Restores all files from external repo without .rice */
 		char *ext_bashrc = path_join(ext_home, ".bashrc");

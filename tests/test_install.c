@@ -1734,11 +1734,32 @@ int main(void)
 		char *ext_rice = path_join(ext_home, ".rice");
 		assert(file_exists(ext_rice) == 0);
 
-		/* Invalid -r invocations */
+		/* Invalid -r / -b invocations */
 		assert(run_process((char *[]){"./rice", "i", "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "-e", "tmux", "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "tmux", ext_home, "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-b", "main", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, "-b", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, "-b", "no-such-branch", NULL}) == RICE_ERR_SOURCE);
+
+		/* Push a secondary branch 'alt' and install tmux from it with -b */
+		char alt_cmd[2048];
+		snprintf(alt_cmd, sizeof(alt_cmd),
+		         "git -C '%s' checkout -b alt && "
+		         "printf 'set -g mouse off\\n' > '%s/.config/tmux/tmux.conf' && "
+		         "git -C '%s' commit -am alt && git -C '%s' push '%s' alt",
+		         pkg_seed, pkg_seed, pkg_seed, pkg_seed, pkg_rem);
+		assert(run_process((char *[]){"sh", "-c", alt_cmd, NULL}) == 0);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, "--branch", "alt", NULL}) == RICE_OK);
+		char *eh_tm1_alt = path_join(ext_home, ".config/tmux/tmux.conf");
+		char *eh_tm2_alt = path_join(ext_home, ".config/tmux/plugins.conf");
+		read_text(eh_tm1_alt, buf, sizeof(buf));
+		assert(strcmp(buf, "set -g mouse off\n") == 0);
+		unlink(eh_tm1_alt);
+		unlink(eh_tm2_alt);
+		free(eh_tm2_alt);
+		free(eh_tm1_alt);
 
 		/* Install only tmux from external repo without .rice */
 		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, NULL}) == RICE_OK);

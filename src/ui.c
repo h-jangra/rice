@@ -725,15 +725,17 @@ static const struct help_kv branches_opts[] = {
     {"-a, --all", "Fetch and list remote branches as well"}};
 static const char *const branches_examples[] = {"rice branches", "rice br -a"};
 
-static const char *const restore_usages[] = {"rice restore [-r <repo>]",
-                                             "rice rs [-r <repo>]"};
+static const char *const restore_usages[] = {"rice restore [-r <repo> [-b <branch>]]",
+                                             "rice rs [-r <repo> [-b <branch>]]"};
 static const struct help_kv restore_opts[] = {
-    {"-r, --repo <repo>", "Restore from external repository without rice init"}};
+    {"-r, --repo <repo>", "Restore from external repository without rice init"},
+    {"-b, --branch <branch>", "Branch in external repository (requires -r)"}};
 static const char *const restore_examples[] = {"rice restore",
-                                               "rice restore -r h-jangra/dots"};
+                                               "rice restore -r h-jangra/dots",
+                                               "rice restore -r h-jangra/dots -b main"};
 
 static const char *const install_usages[] = {"rice install <src> [dest]",
-                                             "rice install <config> -r <repo>",
+                                             "rice install <config> -r <repo> [-b <branch>]",
                                              "rice install -e <src>",
                                              "rice i <src> [dest]"};
 static const struct help_kv install_args[] = {
@@ -741,10 +743,11 @@ static const struct help_kv install_args[] = {
     {"[dest]", "Destination (default: current directory)"}};
 static const struct help_kv install_opts[] = {
     {"-e, --edit", "Edit installation manifest before installing"},
-    {"-r, --repo <repo>", "Install config from external repository"}};
+    {"-r, --repo <repo>", "Install config from external repository"},
+    {"-b, --branch <branch>", "Branch in external repository (requires -r)"}};
 static const char *const install_examples[] = {
     "rice i ~/Downloads/theme",
-    "rice i tmux -r h-jangra/dots",
+    "rice i tmux -r h-jangra/dots -b main",
     "rice i https://github.com/user/repo/tree/main/browser",
     "rice i -e https://example.com/fonts.zip"};
 
@@ -839,7 +842,7 @@ const struct rice_command_help COMMANDS[] = {
      "when -a is passed.",
      NULL, 0, branches_opts, ARR_LEN(branches_opts), branches_examples,
      ARR_LEN(branches_examples)},
-    {"restore", "rs", CMD_GROUP_DOTFILES, "restore [-r <repo>]",
+    {"restore", "rs", CMD_GROUP_DOTFILES, "restore [-r <repo> [-b <branch>]]",
      "Restore missing tracked files", restore_usages, ARR_LEN(restore_usages),
      "Restores missing tracked dotfiles from HEAD into HOME,\n"
      "prompting to back up and replace conflicting local files.",

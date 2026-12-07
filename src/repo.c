@@ -668,7 +668,8 @@ static int git_fetch_filtered(const char *repo, const char *home, const char *la
 	return 0;
 }
 
-static int init_repo_at(const char *repo, const char *home, const char *remote)
+static int init_repo_at(const char *repo, const char *home, const char *remote,
+                        const char *branch)
 {
 	char *init_args[] = {"git", "init", "--bare", (char *)repo, NULL};
 	char *init_out = NULL;
@@ -710,8 +711,13 @@ static int init_repo_at(const char *repo, const char *home, const char *remote)
 			return RICE_ERR_GENERAL;
 		}
 
-		/* Detect default branch before fetching so only that branch is fetched */
-		char *def_branch = detect_remote_default_branch(repo, home);
+		/* Detect default branch before fetching unless a branch was explicitly requested */
+		char *def_branch = branch ? rice_strdup(branch) : detect_remote_default_branch(repo, home);
+		if (branch && !def_branch) {
+			free(norm_remote);
+			rm_rf(repo);
+			return RICE_ERR_GENERAL;
+		}
 		if (def_branch) {
 			char refspec[512];
 			snprintf(refspec, sizeof(refspec), "+refs/heads/%s:refs/remotes/origin/%s",
@@ -768,7 +774,8 @@ static int init_repo_at(const char *repo, const char *home, const char *remote)
 	return rc;
 }
 
-static int open_repo_or_external(const char *ext_repo, char **home_out, char **repo_out)
+static int open_repo_or_external(const char *ext_repo, const char *ext_branch,
+                                 char **home_out, char **repo_out)
 {
 	if (!ext_repo)
 		return open_repo(home_out, repo_out);
@@ -785,7 +792,7 @@ static int open_repo_or_external(const char *ext_repo, char **home_out, char **r
 		return RICE_ERR_FS;
 	}
 
-	rc = init_repo_at(tmp_repo, home, ext_repo);
+	rc = init_repo_at(tmp_repo, home, ext_repo, ext_branch);
 	if (rc != RICE_OK) {
 		rm_rf(tmp_repo);
 		free(tmp_repo);
@@ -851,7 +858,7 @@ static int reinit_repo_with_backup(const char *home, const char *repo,
 	}
 	rmdir(staging);
 
-	int rc = init_repo_at(staging, home, remote);
+	int rc = init_repo_at(staging, home, remote, NULL);
 	if (rc != RICE_OK) {
 		rm_rf(staging);
 		free(staging);
@@ -916,7 +923,7 @@ int cmd_init(int argc, char **argv)
 	if (file_exists(repo)) {
 		rc = reinit_repo_with_backup(home, repo, remote, force);
 	} else {
-		rc = init_repo_at(repo, home, remote);
+		rc = init_repo_at(repo, home, remote, NULL);
 		if (rc == RICE_OK)
 			ui_ok("Initialized repository at %s", repo);
 	}
@@ -3034,6 +3041,7 @@ cleanup:
 int cmd_restore(int argc, char **argv)
 {
 	const char *ext_repo = NULL;
+	const char *ext_branch = NULL;
 	for (int i = 0; i < argc; i++) {
 		if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--repo") == 0) {
 			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
@@ -3045,16 +3053,31 @@ int cmd_restore(int argc, char **argv)
 				return RICE_ERR_ARGS;
 			}
 			ext_repo = argv[++i];
+		} else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--branch") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+				ui_err("'%s' requires a value", argv[i]);
+				return RICE_ERR_ARGS;
+			}
+			if (ext_branch) {
+				ui_err("duplicate '%s' option", argv[i]);
+				return RICE_ERR_ARGS;
+			}
+			ext_branch = argv[++i];
 		} else if (argv[i][0] == '-') {
 			ui_err("unknown option '%s'", argv[i]);
 			return RICE_ERR_ARGS;
 		} else {
-			return ui_err_usage("rice restore [-r <repo>]");
+			return ui_err_usage("rice restore [-r <repo> [-b <branch>]]");
 		}
 	}
 
+	if (ext_branch && !ext_repo) {
+		ui_err("'-b' requires '-r'");
+		return RICE_ERR_ARGS;
+	}
+
 	char *home = NULL, *repo = NULL;
-	int rc = open_repo_or_external(ext_repo, &home, &repo);
+	int rc = open_repo_or_external(ext_repo, ext_branch, &home, &repo);
 	if (rc != RICE_OK)
 		return rc;
 
@@ -3134,13 +3157,13 @@ static size_t collect_matches(char *const *entries, size_t n_entries, const char
 	return n_matches;
 }
 
-int repo_install_package(const char *name, const char *ext_repo)
+int repo_install_package(const char *name, const char *ext_repo, const char *ext_branch)
 {
 	if (!name || name[0] == '\0')
 		return RICE_ERR_ARGS;
 
 	char *home = NULL, *repo = NULL;
-	int rc = open_repo_or_external(ext_repo, &home, &repo);
+	int rc = open_repo_or_external(ext_repo, ext_branch, &home, &repo);
 	if (rc != RICE_OK)
 		return rc;
 

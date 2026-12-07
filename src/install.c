@@ -1676,7 +1676,7 @@ static int install_one(const char *source_arg, const char *dest_arg,
       strchr(source_arg, '/') == NULL &&
       strncmp(source_arg, "http://", 7) != 0 &&
       strncmp(source_arg, "https://", 8) != 0 && !file_exists(source_arg)) {
-    return repo_install_package(source_arg);
+    return repo_install_package(source_arg, NULL);
   }
 
   struct parsed_source src;
@@ -1993,6 +1993,7 @@ static int run_install_batch(void) {
 
 int cmd_install(int argc, char **argv) {
   int edit_mode = 0;
+  const char *ext_repo = NULL;
   const char *pos[2] = {NULL, NULL};
   int npos = 0;
 
@@ -2001,6 +2002,16 @@ int cmd_install(int argc, char **argv) {
       return ui_print_cmd_help("install");
     } else if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--edit") == 0) {
       edit_mode = 1;
+    } else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--repo") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        ui_err("'%s' requires a value", argv[i]);
+        return RICE_ERR_ARGS;
+      }
+      if (ext_repo) {
+        ui_err("duplicate '%s' option", argv[i]);
+        return RICE_ERR_ARGS;
+      }
+      ext_repo = argv[++i];
     } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
       ui_err("unknown option '%s'", argv[i]);
       return RICE_ERR_ARGS;
@@ -2009,6 +2020,12 @@ int cmd_install(int argc, char **argv) {
         return ui_err_usage("rice install [-e|--edit] <source> [destination]");
       pos[npos++] = argv[i];
     }
+  }
+
+  if (ext_repo) {
+    if (edit_mode || npos != 1)
+      return ui_err_usage("rice install <config> -r <repo>");
+    return repo_install_package(pos[0], ext_repo);
   }
 
   if (edit_mode) {

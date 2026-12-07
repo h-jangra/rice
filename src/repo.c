@@ -264,6 +264,7 @@ static int index_get_paths(const char *repo, const char *home, int want_adopted,
 			free(out);
 			return -1;
 		}
+		unquote_git_path(list[n]);
 		n++;
 	}
 	free(out);
@@ -765,6 +766,36 @@ static int init_repo_at(const char *repo, const char *home, const char *remote)
 	if (rc != RICE_OK)
 		rm_rf(repo);
 	return rc;
+}
+
+static int open_repo_or_external(const char *ext_repo, char **home_out, char **repo_out)
+{
+	if (!ext_repo)
+		return open_repo(home_out, repo_out);
+
+	char *home = NULL, *unused_repo = NULL;
+	int rc = repo_paths(&home, &unused_repo);
+	free(unused_repo);
+	if (rc != RICE_OK)
+		return rc;
+
+	char *tmp_repo = make_private_tmpdir("rice-ext");
+	if (!tmp_repo) {
+		free(home);
+		return RICE_ERR_FS;
+	}
+
+	rc = init_repo_at(tmp_repo, home, ext_repo);
+	if (rc != RICE_OK) {
+		rm_rf(tmp_repo);
+		free(tmp_repo);
+		free(home);
+		return rc;
+	}
+
+	*home_out = home;
+	*repo_out = tmp_repo;
+	return RICE_OK;
 }
 
 static char *make_backup_path(const char *home, const char *prefix)
@@ -3002,12 +3033,28 @@ cleanup:
 
 int cmd_restore(int argc, char **argv)
 {
-	(void)argv;
-	if (argc != 0)
-		return ui_err_usage("rice restore");
+	const char *ext_repo = NULL;
+	for (int i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--repo") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+				ui_err("'%s' requires a value", argv[i]);
+				return RICE_ERR_ARGS;
+			}
+			if (ext_repo) {
+				ui_err("duplicate '%s' option", argv[i]);
+				return RICE_ERR_ARGS;
+			}
+			ext_repo = argv[++i];
+		} else if (argv[i][0] == '-') {
+			ui_err("unknown option '%s'", argv[i]);
+			return RICE_ERR_ARGS;
+		} else {
+			return ui_err_usage("rice restore [-r <repo>]");
+		}
+	}
 
 	char *home = NULL, *repo = NULL;
-	int rc = open_repo(&home, &repo);
+	int rc = open_repo_or_external(ext_repo, &home, &repo);
 	if (rc != RICE_OK)
 		return rc;
 
@@ -3040,6 +3087,8 @@ int cmd_restore(int argc, char **argv)
 	free(files);
 	free(tree_out);
 out:
+	if (ext_repo && repo)
+		rm_rf(repo);
 	free(home);
 	free(repo);
 	return rc;
@@ -3085,13 +3134,13 @@ static size_t collect_matches(char *const *entries, size_t n_entries, const char
 	return n_matches;
 }
 
-int repo_install_package(const char *name)
+int repo_install_package(const char *name, const char *ext_repo)
 {
 	if (!name || name[0] == '\0')
 		return RICE_ERR_ARGS;
 
 	char *home = NULL, *repo = NULL;
-	int rc = open_repo(&home, &repo);
+	int rc = open_repo_or_external(ext_repo, &home, &repo);
 	if (rc != RICE_OK)
 		return rc;
 
@@ -3181,6 +3230,8 @@ free_matches:
 	free(all_entries);
 	free(tree_out);
 out:
+	if (ext_repo && repo)
+		rm_rf(repo);
 	free(home);
 	free(repo);
 	return rc;

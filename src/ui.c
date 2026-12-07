@@ -725,19 +725,26 @@ static const struct help_kv branches_opts[] = {
     {"-a, --all", "Fetch and list remote branches as well"}};
 static const char *const branches_examples[] = {"rice branches", "rice br -a"};
 
-static const char *const restore_usages[] = {"rice restore", "rice rs"};
-static const char *const restore_examples[] = {"rice restore", "rice rs"};
+static const char *const restore_usages[] = {"rice restore [-r <repo>]",
+                                             "rice rs [-r <repo>]"};
+static const struct help_kv restore_opts[] = {
+    {"-r, --repo <repo>", "Restore from external repository without rice init"}};
+static const char *const restore_examples[] = {"rice restore",
+                                               "rice restore -r h-jangra/dots"};
 
 static const char *const install_usages[] = {"rice install <src> [dest]",
+                                             "rice install <config> -r <repo>",
                                              "rice install -e <src>",
                                              "rice i <src> [dest]"};
 static const struct help_kv install_args[] = {
     {"<src>", "Local path, ~/.rice path, owner/repo[/path], or URL"},
     {"[dest]", "Destination (default: current directory)"}};
 static const struct help_kv install_opts[] = {
-    {"-e, --edit", "Edit installation manifest before installing"}};
+    {"-e, --edit", "Edit installation manifest before installing"},
+    {"-r, --repo <repo>", "Install config from external repository"}};
 static const char *const install_examples[] = {
     "rice i ~/Downloads/theme",
+    "rice i tmux -r h-jangra/dots",
     "rice i https://github.com/user/repo/tree/main/browser",
     "rice i -e https://example.com/fonts.zip"};
 
@@ -832,11 +839,12 @@ const struct rice_command_help COMMANDS[] = {
      "when -a is passed.",
      NULL, 0, branches_opts, ARR_LEN(branches_opts), branches_examples,
      ARR_LEN(branches_examples)},
-    {"restore", "rs", CMD_GROUP_DOTFILES, "restore",
+    {"restore", "rs", CMD_GROUP_DOTFILES, "restore [-r <repo>]",
      "Restore missing tracked files", restore_usages, ARR_LEN(restore_usages),
      "Restores missing tracked dotfiles from HEAD into HOME,\n"
      "prompting to back up and replace conflicting local files.",
-     NULL, 0, NULL, 0, restore_examples, ARR_LEN(restore_examples)},
+     NULL, 0, restore_opts, ARR_LEN(restore_opts), restore_examples,
+     ARR_LEN(restore_examples)},
     {"install", "i", CMD_GROUP_INSTALLERS, "install <src> [dest]",
      "Install files from a path or URL", install_usages,
      ARR_LEN(install_usages),

@@ -1726,6 +1726,51 @@ int main(void)
 	char *inst_miss[] = {"./rice", "i", "no-such-pkg", NULL};
 	assert(run_process(inst_miss) == RICE_ERR_SOURCE);
 
+	/* 5. External repo install (-r / --repo) without rice init */
+	{
+		char *ext_home = path_join(root, "ext_pkg_home");
+		assert(mkdir_p(ext_home) == 0);
+		assert(setenv("HOME", ext_home, 1) == 0);
+		char *ext_rice = path_join(ext_home, ".rice");
+		assert(file_exists(ext_rice) == 0);
+
+		/* Invalid -r invocations */
+		assert(run_process((char *[]){"./rice", "i", "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "-e", "tmux", "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "tmux", ext_home, "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", NULL}) == RICE_ERR_ARGS);
+
+		/* Install only tmux from external repo without .rice */
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, NULL}) == RICE_OK);
+		assert(file_exists(ext_rice) == 0);
+		char *eh_tm1 = path_join(ext_home, ".config/tmux/tmux.conf");
+		char *eh_tm2 = path_join(ext_home, ".config/tmux/plugins.conf");
+		char *eh_zsh = path_join(ext_home, ".zshrc");
+		read_text(eh_tm1, buf, sizeof(buf));
+		assert(strcmp(buf, "set -g mouse on\n") == 0);
+		assert(file_exists(eh_tm2) == 1);
+		assert(file_exists(eh_zsh) == 0);
+
+		/* Overwrite prompt + backup with --repo */
+		write_text(eh_zsh, "local-ext-zsh\n");
+		char ext_cmd[1024];
+		snprintf(ext_cmd, sizeof(ext_cmd), "printf 'y\\n' | ./rice i .zshrc --repo '%s'", pkg_rem);
+		assert(run_process((char *[]){"sh", "-c", ext_cmd, NULL}) == RICE_OK);
+		read_text(eh_zsh, buf, sizeof(buf));
+		assert(strcmp(buf, "export EDITOR=vi\n") == 0);
+		char *eh_zsh_bak = path_join(ext_home, ".zshrc.bak");
+		read_text(eh_zsh_bak, buf, sizeof(buf));
+		assert(strcmp(buf, "local-ext-zsh\n") == 0);
+		assert(file_exists(ext_rice) == 0);
+
+		free(eh_zsh_bak);
+		free(eh_zsh);
+		free(eh_tm2);
+		free(eh_tm1);
+		free(ext_rice);
+		free(ext_home);
+	}
+
 	free(h_tb);
 	free(h_ta);
 	free(h_zsh);

@@ -338,6 +338,66 @@ int main(void)
 		assert(file_exists(utf8_2) == 1);
 	}
 
+	/* External restore (-r / --repo) works without rice init and leaves ~/.rice untouched */
+	{
+		char ext_tmpl[] = "/tmp/rice-ext-rs-XXXXXX";
+		char *ext_home = mkdtemp(ext_tmpl);
+		assert(ext_home != NULL);
+		assert(setenv("HOME", ext_home, 1) == 0);
+
+		char *ext_rice = path_join(ext_home, ".rice");
+		assert(file_exists(ext_rice) == 0);
+
+		assert(run_process((char *[]){"git", "--git-dir", remote, "config", "uploadpack.allowFilter", "true", NULL}) == 0);
+		assert(run_process((char *[]){"git", "--git-dir", remote, "config", "uploadpack.allowAnySHA1InWant", "true", NULL}) == 0);
+
+		/* Invalid -r invocations */
+		assert(run_process((char *[]){"./rice", "restore", "-r", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-r", remote, NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "extra", NULL}) == RICE_ERR_ARGS);
+
+		/* Restores all files from external repo without .rice */
+		char *ext_bashrc = path_join(ext_home, ".bashrc");
+		char *ext_app = path_join(ext_home, ".config/app.conf");
+		char *ext_rs[] = {"./rice", "restore", "-r", remote, NULL};
+		assert(run_process(ext_rs) == RICE_OK);
+		assert(file_exists(ext_rice) == 0);
+		read_text(ext_bashrc, buf, sizeof(buf));
+		assert(strcmp(buf, "repo-bashrc\n") == 0);
+		read_text(ext_app, buf, sizeof(buf));
+		assert(strcmp(buf, "repo-app\n") == 0);
+
+		/* Conflict prompt + backup works with --repo */
+		write_text(ext_bashrc, "local-mod\n");
+		char ext_cmd[1024];
+		snprintf(ext_cmd, sizeof(ext_cmd), "printf 'y\\n' | ./rice restore --repo '%s'", remote);
+		assert(run_process((char *[]){"sh", "-c", ext_cmd, NULL}) == RICE_OK);
+		read_text(ext_bashrc, buf, sizeof(buf));
+		assert(strcmp(buf, "repo-bashrc\n") == 0);
+		char *ext_bak = path_join(ext_home, ".bashrc.bak");
+		read_text(ext_bak, buf, sizeof(buf));
+		assert(strcmp(buf, "local-mod\n") == 0);
+		assert(file_exists(ext_rice) == 0);
+
+		/* Existing ~/.rice is not modified by restore -r */
+		assert(run_process((char *[]){"./rice", "init", NULL}) == RICE_OK);
+		char *head_before = NULL;
+		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "rev-parse", "--verify", "HEAD"}, &head_before) != 0);
+		free(head_before);
+		unlink(ext_app);
+		assert(run_process(ext_rs) == RICE_OK);
+		assert(file_exists(ext_app) == 1);
+		char *head_after = NULL;
+		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "rev-parse", "--verify", "HEAD"}, &head_after) != 0);
+		free(head_after);
+
+		free(ext_bak);
+		free(ext_app);
+		free(ext_bashrc);
+		free(ext_rice);
+		rm_rf_test(ext_home);
+	}
+
 	free(utf8_2);
 	free(quote_2);
 	free(bashrc2);

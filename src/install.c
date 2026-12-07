@@ -2033,14 +2033,9 @@ int cmd_install(int argc, char **argv) {
     }
   }
 
-  if (ext_branch && !ext_repo) {
-    ui_err("'-b' requires '-r'");
-    return RICE_ERR_ARGS;
-  }
-
-  if (ext_repo) {
+  if (ext_repo || ext_branch) {
     if (edit_mode || npos != 1)
-      return ui_err_usage("rice install <config> -r <repo> [-b <branch>]");
+      return ui_err_usage("rice install <config> [-r <repo>] [-b <branch>]");
     return repo_install_package(pos[0], ext_repo, ext_branch);
   }
 

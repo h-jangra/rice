@@ -355,7 +355,6 @@ int main(void)
 		assert(run_process((char *[]){"./rice", "restore", "-r", NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-r", remote, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "extra", NULL}) == RICE_ERR_ARGS);
-		assert(run_process((char *[]){"./rice", "restore", "-b", "main", NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-b", NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "restore", "-r", remote, "-b", "no-such-branch", NULL}) == RICE_ERR_SOURCE);
 
@@ -402,17 +401,31 @@ int main(void)
 		assert(strcmp(buf, "local-mod\n") == 0);
 		assert(file_exists(ext_rice) == 0);
 
-		/* Existing ~/.rice is not modified by restore -r */
-		assert(run_process((char *[]){"./rice", "init", NULL}) == RICE_OK);
+		/* Existing ~/.rice is not modified by restore -r, and restore -b works on initialized ~/.rice */
+		assert(run_process((char *[]){"./rice", "init", remote, NULL}) == RICE_OK);
 		char *head_before = NULL;
-		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "rev-parse", "--verify", "HEAD"}, &head_before) != 0);
-		free(head_before);
+		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "symbolic-ref", "HEAD"}, &head_before) == 0);
 		unlink(ext_app);
 		assert(run_process(ext_rs) == RICE_OK);
 		assert(file_exists(ext_app) == 1);
 		char *head_after = NULL;
-		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "rev-parse", "--verify", "HEAD"}, &head_after) != 0);
+		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "symbolic-ref", "HEAD"}, &head_after) == 0);
+		assert(strcmp(head_before, head_after) == 0);
 		free(head_after);
+
+		/* restore -b alt on initialized ~/.rice fetches origin/alt without switching HEAD */
+		char *ext_alt2 = path_join(ext_home, ".alt_only");
+		assert(file_exists(ext_alt2) == 0);
+		assert(run_process((char *[]){"./rice", "restore", "-b", "alt", NULL}) == RICE_OK);
+		read_text(ext_alt2, buf, sizeof(buf));
+		assert(strcmp(buf, "from-alt\n") == 0);
+		assert(run_process((char *[]){"./rice", "restore", "-b", "no-such-branch", NULL}) == RICE_ERR_SOURCE);
+		char *head_after_b = NULL;
+		assert(run_process_capture((char *[]){"git", "--git-dir", ext_rice, "symbolic-ref", "HEAD"}, &head_after_b) == 0);
+		assert(strcmp(head_before, head_after_b) == 0);
+		free(head_after_b);
+		free(head_before);
+		free(ext_alt2);
 
 		free(ext_bak);
 		free(ext_app);

@@ -1739,7 +1739,7 @@ int main(void)
 		assert(run_process((char *[]){"./rice", "i", "-e", "tmux", "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "tmux", ext_home, "-r", pkg_rem, NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", NULL}) == RICE_ERR_ARGS);
-		assert(run_process((char *[]){"./rice", "i", "tmux", "-b", "main", NULL}) == RICE_ERR_ARGS);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-b", NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, "-b", NULL}) == RICE_ERR_ARGS);
 		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, "-b", "no-such-branch", NULL}) == RICE_ERR_SOURCE);
 
@@ -1760,6 +1760,16 @@ int main(void)
 		unlink(eh_tm2_alt);
 		free(eh_tm2_alt);
 		free(eh_tm1_alt);
+
+		/* rice i tmux -b alt on initialized ~/.rice works without switching HEAD */
+		assert(setenv("HOME", pkg_home, 1) == 0);
+		unlink(h_tm1);
+		unlink(h_tm2);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-b", "alt", NULL}) == RICE_OK);
+		read_text(h_tm1, buf, sizeof(buf));
+		assert(strcmp(buf, "set -g mouse off\n") == 0);
+		assert(run_process((char *[]){"./rice", "i", "tmux", "-b", "no-such-branch", NULL}) == RICE_ERR_SOURCE);
+		assert(setenv("HOME", ext_home, 1) == 0);
 
 		/* Install only tmux from external repo without .rice */
 		assert(run_process((char *[]){"./rice", "i", "tmux", "-r", pkg_rem, NULL}) == RICE_OK);

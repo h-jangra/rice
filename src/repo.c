@@ -2755,7 +2755,7 @@ static void print_restored_groups(char *const *missing, size_t n_missing)
 	free(groups);
 }
 
-static int restore_file_list(const char *home, const char *repo,
+static int restore_file_list(const char *home, const char *repo, const char *tree_ref,
                              char **files, size_t n_files, int prompt_overwrite,
                              size_t *n_restored_out)
 {
@@ -2764,12 +2764,14 @@ static int restore_file_list(const char *home, const char *repo,
 	if (n_files == 0)
 		return RICE_OK;
 
-	/* Batch-fetch all HEAD blob OIDs in one Git process */
-	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "-r", "HEAD"};
+	const char *ref = tree_ref ? tree_ref : "HEAD";
+
+	/* Batch-fetch all tree blob OIDs in one Git process */
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "-r", (char *)ref};
 	char *tree_raw = NULL;
 	if (run_git_argv(repo, home, 1, &tree_raw, 5, ls_args) != 0 || !tree_raw) {
 		free(tree_raw);
-		ui_err("failed to inspect HEAD tree");
+		ui_err("failed to inspect %s tree", ref);
 		return RICE_ERR_SOURCE;
 	}
 
@@ -2977,7 +2979,7 @@ static int restore_file_list(const char *home, const char *repo,
 			goto cleanup;
 		}
 		co_args[0] = "checkout";
-		co_args[1] = "HEAD";
+		co_args[1] = (char *)ref;
 		co_args[2] = "--";
 		for (size_t i = 0; i < n_missing; i++) {
 			co_args[3 + i] = path_join(home, missing[i]);
@@ -2990,25 +2992,62 @@ static int restore_file_list(const char *home, const char *repo,
 			}
 		}
 
+		int is_head = (strcmp(ref, "HEAD") == 0);
 		char **all_skipped = NULL;
 		size_t n_skipped = 0;
-		char **restore_skipped = calloc(n_missing, sizeof(*restore_skipped));
+		char **restore_skipped = NULL;
 		size_t n_restore_skipped = 0;
-		if (restore_skipped && index_get_paths(repo, home, 0, &all_skipped, &n_skipped) == 0 && n_skipped > 0) {
-			for (size_t i = 0; i < n_missing; i++) {
-				if (str_list_contains(all_skipped, n_skipped, missing[i]))
-					restore_skipped[n_restore_skipped++] = missing[i];
+		char *tmp_idx_dir = NULL;
+		char *saved_idx_env = NULL;
+
+		if (is_head) {
+			restore_skipped = calloc(n_missing, sizeof(*restore_skipped));
+			if (restore_skipped && index_get_paths(repo, home, 0, &all_skipped, &n_skipped) == 0 && n_skipped > 0) {
+				for (size_t i = 0; i < n_missing; i++) {
+					if (str_list_contains(all_skipped, n_skipped, missing[i]))
+						restore_skipped[n_restore_skipped++] = missing[i];
+				}
+				if (n_restore_skipped > 0)
+					index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 0);
 			}
-			if (n_restore_skipped > 0)
-				index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 0);
+		} else {
+			/* Use a throwaway index so restoring from another branch never mutates ~/.rice/index */
+			tmp_idx_dir = make_private_tmpdir("rice-idx");
+			char *tmp_idx = tmp_idx_dir ? path_join(tmp_idx_dir, "index") : NULL;
+			if (!tmp_idx) {
+				rm_rf(tmp_idx_dir);
+				free(tmp_idx_dir);
+				for (size_t i = 0; i < n_missing; i++)
+					free(co_args[3 + i]);
+				free(co_args);
+				rc = RICE_ERR_FS;
+				goto cleanup;
+			}
+			const char *old_idx = getenv("GIT_INDEX_FILE");
+			if (old_idx)
+				saved_idx_env = rice_strdup(old_idx);
+			setenv("GIT_INDEX_FILE", tmp_idx, 1);
+			free(tmp_idx);
 		}
 
 		if (run_git_quiet_target(repo, home, "Restoring", "dotfiles", "restore failed",
 		                         (int)(3 + n_missing), co_args) != 0) {
-			if (n_restore_skipped > 0)
+			if (is_head && n_restore_skipped > 0)
 				index_update_skip_worktree(repo, home, restore_skipped, n_restore_skipped, 1);
 			rc = RICE_ERR_GENERAL;
 		}
+
+		if (!is_head) {
+			if (saved_idx_env) {
+				setenv("GIT_INDEX_FILE", saved_idx_env, 1);
+				free(saved_idx_env);
+			} else {
+				unsetenv("GIT_INDEX_FILE");
+			}
+			rm_rf(tmp_idx_dir);
+			free(tmp_idx_dir);
+		}
+
 		free(restore_skipped);
 		free_str_list(all_skipped, n_skipped);
 		for (size_t i = 0; i < n_missing; i++)
@@ -3036,6 +3075,36 @@ cleanup:
 	free(head_entries);
 	free(tree_raw);
 	return rc;
+}
+
+static int resolve_tree_ref(const char *repo, const char *home,
+                            const char *ext_repo, const char *ext_branch,
+                            char **ref_out)
+{
+	if (ext_repo || !ext_branch) {
+		*ref_out = rice_strdup("HEAD");
+		return *ref_out ? RICE_OK : RICE_ERR_GENERAL;
+	}
+
+	char local_ref[512];
+	snprintf(local_ref, sizeof(local_ref), "refs/heads/%s", ext_branch);
+	if (ref_exists(repo, home, local_ref)) {
+		*ref_out = rice_strdup(local_ref);
+		return *ref_out ? RICE_OK : RICE_ERR_GENERAL;
+	}
+
+	if (fetch_all_remote_refs(repo, home) != 0)
+		return RICE_ERR_SOURCE;
+
+	char remote_ref[512];
+	snprintf(remote_ref, sizeof(remote_ref), "refs/remotes/origin/%s", ext_branch);
+	if (ref_exists(repo, home, remote_ref)) {
+		*ref_out = rice_strdup(remote_ref);
+		return *ref_out ? RICE_OK : RICE_ERR_GENERAL;
+	}
+
+	ui_err("branch '%s' not found locally or on origin", ext_branch);
+	return RICE_ERR_SOURCE;
 }
 
 int cmd_restore(int argc, char **argv)
@@ -3067,24 +3136,23 @@ int cmd_restore(int argc, char **argv)
 			ui_err("unknown option '%s'", argv[i]);
 			return RICE_ERR_ARGS;
 		} else {
-			return ui_err_usage("rice restore [-r <repo> [-b <branch>]]");
+			return ui_err_usage("rice restore [-r <repo>] [-b <branch>]");
 		}
 	}
 
-	if (ext_branch && !ext_repo) {
-		ui_err("'-b' requires '-r'");
-		return RICE_ERR_ARGS;
-	}
-
-	char *home = NULL, *repo = NULL;
+	char *home = NULL, *repo = NULL, *tree_ref = NULL;
 	int rc = open_repo_or_external(ext_repo, ext_branch, &home, &repo);
 	if (rc != RICE_OK)
 		return rc;
 
-	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", "HEAD"};
+	rc = resolve_tree_ref(repo, home, ext_repo, ext_branch, &tree_ref);
+	if (rc != RICE_OK)
+		goto out;
+
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", tree_ref};
 	char *tree_out = NULL;
 	if (run_git_argv(repo, home, 1, &tree_out, 7, ls_args) != 0 || !tree_out) {
-		ui_err("nothing to restore (HEAD not found)");
+		ui_err("nothing to restore (%s not found)", tree_ref);
 		free(tree_out);
 		rc = RICE_ERR_SOURCE;
 		goto out;
@@ -3099,7 +3167,7 @@ int cmd_restore(int argc, char **argv)
 	}
 
 	size_t n_restored = 0;
-	rc = restore_file_list(home, repo, files, n_files, 1, &n_restored);
+	rc = restore_file_list(home, repo, tree_ref, files, n_files, 1, &n_restored);
 	if (rc == RICE_OK) {
 		if (n_restored > 0)
 			ui_ok("Restored %zu %s", n_restored, n_restored == 1 ? "file" : "files");
@@ -3110,6 +3178,7 @@ int cmd_restore(int argc, char **argv)
 	free(files);
 	free(tree_out);
 out:
+	free(tree_ref);
 	if (ext_repo && repo)
 		rm_rf(repo);
 	free(home);
@@ -3162,15 +3231,19 @@ int repo_install_package(const char *name, const char *ext_repo, const char *ext
 	if (!name || name[0] == '\0')
 		return RICE_ERR_ARGS;
 
-	char *home = NULL, *repo = NULL;
+	char *home = NULL, *repo = NULL, *tree_ref = NULL;
 	int rc = open_repo_or_external(ext_repo, ext_branch, &home, &repo);
 	if (rc != RICE_OK)
 		return rc;
 
-	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "-t", "--name-only", "HEAD"};
+	rc = resolve_tree_ref(repo, home, ext_repo, ext_branch, &tree_ref);
+	if (rc != RICE_OK)
+		goto out;
+
+	char *ls_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "-t", "--name-only", tree_ref};
 	char *tree_out = NULL;
 	if (run_git_argv(repo, home, 1, &tree_out, 8, ls_args) != 0 || !tree_out) {
-		ui_err("bare repository has no commits on HEAD");
+		ui_err("bare repository has no commits on %s", tree_ref);
 		free(tree_out);
 		rc = RICE_ERR_SOURCE;
 		goto out;
@@ -3222,7 +3295,7 @@ int repo_install_package(const char *name, const char *ext_repo, const char *ext
 		goto free_matches;
 	}
 	snprintf(top_spec, top_len, ":/%s", selected);
-	char *sub_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", "HEAD", "--", top_spec};
+	char *sub_args[] = {"-c", "core.quotePath=false", "ls-tree", "--full-tree", "-r", "--name-only", tree_ref, "--", top_spec};
 	char *sub_out = NULL;
 	int sub_rc = run_git_argv(repo, home, 1, &sub_out, 9, sub_args);
 	free(top_spec);
@@ -3241,7 +3314,7 @@ int repo_install_package(const char *name, const char *ext_repo, const char *ext
 		goto free_matches;
 	}
 
-	rc = restore_file_list(home, repo, files, n_files, 1, NULL);
+	rc = restore_file_list(home, repo, tree_ref, files, n_files, 1, NULL);
 	if (rc == RICE_OK)
 		ui_ok("Installed %zu file(s) from repository (%s)", n_files, selected);
 
@@ -3253,6 +3326,7 @@ free_matches:
 	free(all_entries);
 	free(tree_out);
 out:
+	free(tree_ref);
 	if (ext_repo && repo)
 		rm_rf(repo);
 	free(home);

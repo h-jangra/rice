@@ -172,6 +172,23 @@ static void test_subprocess_failures_and_progress(void)
 	assert(strchr(fmt_buf, '%') == NULL);
 	ui_progress_finish(&dl_unknown, 1, NULL);
 
+	/* Elapsed time on the spinner and ETA on the block bar after 1s */
+	struct ui_progress timed;
+	ui_spinner_start(&timed, "Fetching", "origin");
+	timed.start_ms -= 5000;
+	ui_format_progress_line(&timed, 120, 0, fmt_buf, sizeof(fmt_buf));
+	assert(strstr(fmt_buf, "Fetching origin... 5s") != NULL);
+	ui_progress_finish(&timed, 1, NULL);
+
+	ui_progress_start(&timed, "Building", "pkg");
+	timed.start_ms -= 10000;
+	timed.last_pct = 50;
+	ui_format_progress_line(&timed, 120, 0, fmt_buf, sizeof(fmt_buf));
+	assert(strstr(fmt_buf, "50% ~10s") != NULL);
+	assert(strstr(fmt_buf, "█") != NULL && strstr(fmt_buf, "▓") != NULL &&
+	       strstr(fmt_buf, "░") != NULL);
+	ui_progress_finish(&timed, 1, NULL);
+
 	/* Large (>64KB) file copy exercises progress path + exact copy */
 	char tmpl[] = "/tmp/rice-ui-prog-XXXXXX";
 	char *dir = mkdtemp(tmpl);

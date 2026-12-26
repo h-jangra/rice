@@ -50,6 +50,7 @@ struct ui_progress {
 	int is_bar;
 	size_t tick;
 	int last_pct;
+	long long start_ms;
 	long long last_draw_ms;
 	long long bytes_done;
 	long long bytes_total;

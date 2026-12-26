@@ -54,6 +54,7 @@ jobs:
           for f in rice man/rice.1 completions/rice.bash completions/_rice completions/rice.fish; do
             printf '%s\n' "${ARCHIVE_LIST}" | grep -qx "${PKG_DIR}/${f}"
           done
+          (cd dist && sha256sum "rice-${ARCH}-linux.tar.gz" "rice-${ARCH}-linux" > "SHA256SUMS-${ARCH}")
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -72,6 +73,12 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat SHA256SUMS-* > SHA256SUMS
+          rm -f SHA256SUMS-*
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
@@ -80,5 +87,6 @@ jobs:
             dist/rice-x86_64-linux.tar.gz
             dist/rice-aarch64-linux
             dist/rice-aarch64-linux.tar.gz
+            dist/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

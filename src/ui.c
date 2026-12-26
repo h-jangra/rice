@@ -447,6 +447,18 @@ static void format_bytes_pair(long long done, long long total, char *out,
   snprintf(out, cap, "%s / %s %s", dnum, tnum, unit);
 }
 
+static void format_duration(long long ms, char *out, size_t cap) {
+  if (ms < 0)
+    ms = 0;
+  long long secs = ms / 1000;
+  if (secs < 60)
+    snprintf(out, cap, "%llds", secs);
+  else if (secs < 3600)
+    snprintf(out, cap, "%lldm%02llds", secs / 60, secs % 60);
+  else
+    snprintf(out, cap, "%lldh%02lldm", secs / 3600, (secs % 3600) / 60);
+}
+
 size_t ui_format_progress_line(const struct ui_progress *p, int max_cols,
                                int use_color, char *out, size_t cap) {
   if (!p || !out || cap == 0)
@@ -459,6 +471,18 @@ size_t ui_format_progress_line(const struct ui_progress *p, int max_cols,
   const char *c_rst = use_color ? UI_CLR_RESET : "";
 
   char raw[1024];
+  long long elapsed = 0;
+  if (p->start_ms > 0)
+    elapsed = now_ms() - p->start_ms;
+  if (elapsed < 0)
+    elapsed = 0;
+  char elapsed_s[32] = "";
+  if (elapsed >= 1000) {
+    char dur[24];
+    format_duration(elapsed, dur, sizeof(dur));
+    snprintf(elapsed_s, sizeof(elapsed_s), " %s", dur);
+  }
+
   if (p->is_bar && p->last_pct >= 0) {
     int bar_w = 20;
     if (max_cols < 50)
@@ -472,55 +496,70 @@ size_t ui_format_progress_line(const struct ui_progress *p, int max_cols,
       filled = 0;
     if (filled > bar_w)
       filled = bar_w;
+    int edge = (p->last_pct > 0 && filled < bar_w) ? 1 : 0;
 
     char bar[256];
     size_t pos = 0;
     pos += (size_t)snprintf(bar + pos, sizeof(bar) - pos, "%s", c_head);
     for (int i = 0; i < filled && pos + 4 < sizeof(bar); i++) {
-      memcpy(bar + pos, "━", 3);
+      memcpy(bar + pos, "█", 3);
+      pos += 3;
+    }
+    if (edge && pos + 4 < sizeof(bar)) {
+      memcpy(bar + pos, "▓", 3);
       pos += 3;
     }
     pos += (size_t)snprintf(bar + pos, sizeof(bar) - pos, "%s", c_dim);
-    for (int i = filled; i < bar_w && pos + 4 < sizeof(bar); i++) {
+    for (int i = filled + edge; i < bar_w && pos + 4 < sizeof(bar); i++) {
       memcpy(bar + pos, "░", 3);
       pos += 3;
     }
     snprintf(bar + pos, sizeof(bar) - pos, "%s", c_rst);
 
+    char eta[32] = "";
+    if (p->last_pct > 0 && p->last_pct < 100 && elapsed >= 1000) {
+      char dur[24];
+      format_duration(elapsed * (100 - p->last_pct) / p->last_pct, dur,
+                      sizeof(dur));
+      snprintf(eta, sizeof(eta), " ~%s", dur);
+    }
+
     if (p->bytes_total > 0) {
       char sz[64];
       format_bytes_pair(p->bytes_done, p->bytes_total, sz, sizeof(sz));
       if (p->target[0] != '\0')
-        snprintf(raw, sizeof(raw), "%s %s %s... %s (%d%%)", bar, p->label,
-                 p->target, sz, p->last_pct);
+        snprintf(raw, sizeof(raw), "%s %s %s... %s (%d%%)%s", bar, p->label,
+                 p->target, sz, p->last_pct, eta);
       else
-        snprintf(raw, sizeof(raw), "%s %s... %s (%d%%)", bar, p->label, sz,
-                 p->last_pct);
+        snprintf(raw, sizeof(raw), "%s %s... %s (%d%%)%s", bar, p->label, sz,
+                 p->last_pct, eta);
     } else if (p->target[0] != '\0') {
-      snprintf(raw, sizeof(raw), "%s %3d%% %s %s", bar, p->last_pct, p->label,
-               p->target);
+      snprintf(raw, sizeof(raw), "%s %3d%%%s %s %s", bar, p->last_pct, eta,
+               p->label, p->target);
     } else {
-      snprintf(raw, sizeof(raw), "%s %3d%% %s", bar, p->last_pct, p->label);
+      snprintf(raw, sizeof(raw), "%s %3d%%%s %s", bar, p->last_pct, eta,
+               p->label);
     }
   } else {
-    static const char *const spin_frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
-                                              "⠴", "⠦", "⠧", "⠇", "⠏"};
-    const char *frame = spin_frames[p->tick % 10];
+    static const char *const spin_frames[] = {"⣾", "⣽", "⣻", "⢿",
+                                              "⡿", "⣟", "⣯", "⣷"};
+    const char *frame =
+        spin_frames[p->tick % (sizeof(spin_frames) / sizeof(spin_frames[0]))];
     if (p->bytes_done > 0 && p->bytes_total <= 0) {
       char sz[32];
       format_bytes_single(p->bytes_done, sz, sizeof(sz));
       if (p->target[0] != '\0')
-        snprintf(raw, sizeof(raw), "%s%s%s %s %s... %s", c_head, frame, c_rst,
-                 p->label, p->target, sz);
+        snprintf(raw, sizeof(raw), "%s%s%s %s %s... %s%s", c_head, frame,
+                 c_rst, p->label, p->target, sz, elapsed_s);
       else
-        snprintf(raw, sizeof(raw), "%s%s%s %s... %s", c_head, frame, c_rst,
-                 p->label, sz);
+        snprintf(raw, sizeof(raw), "%s%s%s %s... %s%s", c_head, frame, c_rst,
+                 p->label, sz, elapsed_s);
     } else if (p->target[0] != '\0') {
-      snprintf(raw, sizeof(raw), "%s%s%s %s %s...", c_head, frame, c_rst,
-               p->label, p->target);
+      snprintf(raw, sizeof(raw), "%s%s%s %s %s...%s", c_head, frame, c_rst,
+               p->label, p->target, elapsed_s);
     } else {
-      snprintf(raw, sizeof(raw), "%s%s%s %s...", c_head, frame, c_rst,
-               p->label);
+      snprintf(raw, sizeof(raw), "%s%s%s %s...%s", c_head, frame, c_rst,
+               p->label, elapsed_s);
     }
   }
 
@@ -550,7 +589,8 @@ void ui_spinner_start(struct ui_progress *p, const char *label,
   p->is_tty = ui_is_tty(stderr);
   p->is_bar = 0;
   p->last_pct = -1;
-  p->last_draw_ms = now_ms();
+  p->start_ms = now_ms();
+  p->last_draw_ms = p->start_ms;
   copy_trunc(p->label, sizeof(p->label), label ? label : "Working");
   copy_trunc(p->target, sizeof(p->target), target);
   draw_progress_line(p);
@@ -563,7 +603,7 @@ void ui_spinner_tick(struct ui_progress *p) {
   if (now - p->last_draw_ms < 80)
     return;
   p->last_draw_ms = now;
-  p->tick = (p->tick + 1) % 10;
+  p->tick++;
   draw_progress_line(p);
 }
 
@@ -576,7 +616,8 @@ void ui_progress_start(struct ui_progress *p, const char *label,
   p->is_tty = ui_is_tty(stderr);
   p->is_bar = 1;
   p->last_pct = 0;
-  p->last_draw_ms = now_ms();
+  p->start_ms = now_ms();
+  p->last_draw_ms = p->start_ms;
   copy_trunc(p->label, sizeof(p->label), label ? label : "Working");
   copy_trunc(p->target, sizeof(p->target), target);
   draw_progress_line(p);
@@ -632,7 +673,7 @@ void ui_progress_bytes(struct ui_progress *p, long long done,
     if (now - p->last_draw_ms < 80)
       return;
     p->last_draw_ms = now;
-    p->tick = (p->tick + 1) % 10;
+    p->tick++;
     draw_progress_line(p);
   }
 }

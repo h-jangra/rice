@@ -23,8 +23,10 @@ esac
 ARCHIVE="rice-${ARCH}-linux.tar.gz"
 if [ "$VERSION" = "latest" ]; then
     URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
+    SUMS_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS"
 else
     URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
+    SUMS_URL="https://github.com/${REPO}/releases/download/${VERSION}/SHA256SUMS"
 fi
 
 TMPDIR="$(mktemp -d)"
@@ -32,6 +34,11 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 printf 'Downloading %s...\n' "$URL"
 curl --proto '=https' --tlsv1.2 -fsSL "$URL" -o "${TMPDIR}/${ARCHIVE}"
+if curl --proto '=https' --tlsv1.2 -fsSL "$SUMS_URL" -o "${TMPDIR}/SHA256SUMS" 2>/dev/null; then
+    (cd "$TMPDIR" && grep " ${ARCHIVE}$" SHA256SUMS | sha256sum -c -) || { printf 'error: checksum verification failed\n' >&2; exit 1; }
+else
+    printf 'warning: SHA256SUMS not found; skipping checksum verification\n' >&2
+fi
 tar -C "$TMPDIR" -xzf "${TMPDIR}/${ARCHIVE}" --strip-components=1 --no-same-owner --no-same-permissions
 
 [ -f "${TMPDIR}/rice" ] || { printf 'error: invalid release archive\n' >&2; exit 1; }

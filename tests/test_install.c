@@ -1401,6 +1401,68 @@ static void test_install_dir_overwrite(void)
 	free(out);
 	free(err);
 
+	/* 5. Confirming a file over an existing directory replaces it */
+	char *td_dir = path_join(root, "type_file_over_dir");
+	char *td_child = path_join(td_dir, "userChrome.css");
+	char *td_old = path_join(td_child, "old.txt");
+	assert(mkdir_p(td_child) == 0);
+	write_text(td_old, "old-dir\n");
+
+	snprintf(cmd, sizeof(cmd), "printf 'y\\n' | '%s' i '%s' '%s'",
+	         rice_bin, s1, td_dir);
+	out = NULL;
+	err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_OK);
+	assert(err && count_substr(err, "Overwrite ") == 1);
+	free(out);
+	free(err);
+	read_text(td_child, buf, sizeof(buf));
+	assert(strcmp(buf, "new-user\n") == 0);
+	assert(file_exists(td_old) == 0);
+
+	/* 6. Confirming a directory over an existing file replaces it */
+	char *td_file = path_join(root, "type_dir_over_file");
+	write_text(td_file, "old-file\n");
+	snprintf(cmd, sizeof(cmd), "printf 'y\\n' | '%s' i '%s' '%s'",
+	         rice_bin, src_chrome, td_file);
+	out = NULL;
+	err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_OK);
+	assert(err && count_substr(err, "Overwrite ") == 1);
+	free(out);
+	free(err);
+	struct stat td_st;
+	assert(stat(td_file, &td_st) == 0 && S_ISDIR(td_st.st_mode));
+	char *td_new = path_join(td_file, "userChrome.css");
+	read_text(td_new, buf, sizeof(buf));
+	assert(strcmp(buf, "new-user\n") == 0);
+
+	/* 7. Confirming replacement of a nested file by a directory */
+	char *td_nested = path_join(root, "type_nested");
+	char *td_subfile = path_join(td_nested, "sub");
+	assert(mkdir_p(td_nested) == 0);
+	write_text(td_subfile, "old-sub-file\n");
+	snprintf(cmd, sizeof(cmd), "printf 'y\\n' | '%s' i '%s' '%s'",
+	         rice_bin, src_chrome, td_nested);
+	out = NULL;
+	err = NULL;
+	assert(run_process_io((char *[]){"sh", "-c", cmd, NULL}, &out, &err) == RICE_OK);
+	assert(err && count_substr(err, "Overwrite ") == 1);
+	free(out);
+	free(err);
+	assert(stat(td_subfile, &td_st) == 0 && S_ISDIR(td_st.st_mode));
+	char *td_subextra = path_join(td_subfile, "extra.css");
+	read_text(td_subextra, buf, sizeof(buf));
+	assert(strcmp(buf, "new-extra\n") == 0);
+
+	free(td_subextra);
+	free(td_subfile);
+	free(td_nested);
+	free(td_new);
+	free(td_file);
+	free(td_old);
+	free(td_child);
+	free(td_dir);
 	free(nc_d1);
 	free(nc_keep);
 	free(dst_noconf);

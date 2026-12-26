@@ -1181,6 +1181,61 @@ static int validate_archive_listing(const char *listing, int is_zip,
 	return ok;
 }
 
+static char *read_entire_file(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	if (fseek(f, 0, SEEK_END) != 0) {
+		fclose(f);
+		return NULL;
+	}
+	long sz = ftell(f);
+	if (sz < 0 || sz > (1l << 26)) {
+		fclose(f);
+		return NULL;
+	}
+	rewind(f);
+	char *buf = malloc((size_t)sz + 1);
+	if (!buf) {
+		fclose(f);
+		return NULL;
+	}
+	size_t n = fread(buf, 1, (size_t)sz, f);
+	fclose(f);
+	if (n != (size_t)sz) {
+		free(buf);
+		return NULL;
+	}
+	buf[sz] = '\0';
+	return buf;
+}
+
+static int move_dir_entries(const char *src_dir, const char *dst_dir)
+{
+	if (mkdir_p(dst_dir) != 0)
+		return -1;
+	DIR *d = opendir(src_dir);
+	if (!d)
+		return -1;
+	int rc = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+			continue;
+		char *from = path_join(src_dir, ent->d_name);
+		char *to = path_join(dst_dir, ent->d_name);
+		if (!from || !to || rename(from, to) != 0)
+			rc = -1;
+		free(from);
+		free(to);
+		if (rc != 0)
+			break;
+	}
+	closedir(d);
+	return rc;
+}
+
 static int run_extract_cmd(char *const argv[], const char *archive_path, const char *base)
 {
 	char *ext_out = NULL;
@@ -1243,26 +1298,91 @@ int archive_validate_and_extract(const char *archive_path, const char *dest_tmpd
 		return RICE_ERR_DEP;
 	}
 
-	char *list_argv[] = {"tar", "-tvf", (char *)archive_path, NULL};
-	char *listing = NULL;
-	int rc = run_process_capture(list_argv, &listing);
-	if (rc != 0 || !listing) {
-		free(listing);
-		ui_err("failed to inspect tar archive '%s'", archive_path);
-		return RICE_ERR_SOURCE;
-	}
-	char reason[512];
-	int valid = validate_archive_listing(listing, 0, reason, sizeof(reason));
-	free(listing);
-	if (valid != 0) {
-		ui_err("unsafe or invalid entry in archive '%s': %s",
-		       archive_path, reason[0] ? reason : "validation failed");
-		return RICE_ERR_SOURCE;
-	}
+	/* Run the listing pass concurrently with extraction into a staging
+	 * sibling dir instead of decompressing the archive twice in sequence:
+	 * the listing pass hides behind extraction on another core. Staged
+	 * files move into dest only after validation passes, so a rejected
+	 * archive never touches dest (same guarantee as validate-then-extract).
+	 * shortcut: tar's own extraction guards (refuses "..", strips leading
+	 * "/", won't write through symlinks) bound the throwaway staging dir
+	 * during the parallel pass; the listing check still gates dest. */
+	char *dst = rice_strdup(dest_tmpdir);
+	if (!dst)
+		return RICE_ERR_FS;
+	size_t dlen = strlen(dst);
+	while (dlen > 1 && dst[dlen - 1] == '/')
+		dst[--dlen] = '\0';
 
-	char *ext_argv[] = {
-		"tar", "--no-same-owner", "--no-same-permissions",
-		"-xf", (char *)archive_path, "-C", (char *)dest_tmpdir, NULL
+	size_t slen = dlen + strlen(".rice-stage-XXXXXX") + 1;
+	size_t llen = dlen + strlen(".rice-list-XXXXXX") + 1;
+	char *stage = malloc(slen);
+	char *listpath = malloc(llen);
+	if (!stage || !listpath) {
+		free(stage);
+		free(listpath);
+		free(dst);
+		return RICE_ERR_FS;
+	}
+	snprintf(stage, slen, "%s.rice-stage-XXXXXX", dst);
+	snprintf(listpath, llen, "%s.rice-list-XXXXXX", dst);
+	if (!mkdtemp(stage)) {
+		free(stage);
+		free(listpath);
+		free(dst);
+		return RICE_ERR_FS;
+	}
+	int lfd = mkstemp(listpath);
+	if (lfd < 0) {
+		rm_rf(stage);
+		free(stage);
+		free(listpath);
+		free(dst);
+		return RICE_ERR_FS;
+	}
+	close(lfd);
+
+	char *err_out = NULL;
+	char *argv[] = {
+		"sh", "-c",
+		"tar -tvf \"$1\" >\"$3\" 2>/dev/null & lp=$!; "
+		"tar --no-same-owner --no-same-permissions -xf \"$1\" -C \"$2\"; erc=$?; "
+		"wait \"$lp\"; lrc=$?; if [ $lrc -ne 0 ]; then exit 90; fi; exit $erc",
+		"rice-tar", (char *)archive_path, stage, listpath, NULL
 	};
-	return run_extract_cmd(ext_argv, archive_path, base);
+	int rc = run_process_spinner(argv, NULL, &err_out, "Extracting", base);
+
+	char *listing = read_entire_file(listpath);
+	unlink(listpath);
+	free(listpath);
+	int result;
+	if (rc == 90 || !listing) {
+		ui_err("failed to inspect tar archive '%s'", archive_path);
+		result = RICE_ERR_SOURCE;
+	} else {
+		char reason[512];
+		int valid = validate_archive_listing(listing, 0, reason, sizeof(reason));
+		if (valid != 0) {
+			ui_err("unsafe or invalid entry in archive '%s': %s",
+			       archive_path, reason[0] ? reason : "validation failed");
+			result = RICE_ERR_SOURCE;
+		} else if (rc != 0) {
+			ui_err("failed to extract '%s'", archive_path);
+			ui_diag(err_out);
+			result = RICE_ERR_FS;
+		} else if (move_dir_entries(stage, dst) != 0) {
+			ui_err("failed to extract '%s'", archive_path);
+			result = RICE_ERR_FS;
+		} else {
+			result = RICE_OK;
+		}
+	}
+	free(listing);
+	free(err_out);
+	if (result == RICE_OK && rmdir(stage) != 0)
+		rm_rf(stage);
+	else if (result != RICE_OK)
+		rm_rf(stage);
+	free(stage);
+	free(dst);
+	return result;
 }

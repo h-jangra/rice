@@ -941,6 +941,35 @@ static int load_bin_manifest(const char *bins, const char *local, const char *na
 	return RICE_OK;
 }
 
+static void remove_desktop_entry(const char *home, const char *name)
+{
+	char *apps = path_join(home, ".local/share/applications");
+	if (apps) {
+		size_t n = strlen(apps) + 1 + strlen(name) + 9;
+		char *p = malloc(n);
+		if (p) {
+			snprintf(p, n, "%s/%s.desktop", apps, name);
+			unlink(p);
+			free(p);
+		}
+		free(apps);
+	}
+	char *icons = path_join(home, ".local/share/icons");
+	if (icons) {
+		const char *exts[] = {"png", "svg", "xpm", "ico", "jpg", "jpeg"};
+		for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+			size_t n = strlen(icons) + 1 + strlen(name) + 1 + strlen(exts[i]) + 1;
+			char *p = malloc(n);
+			if (!p)
+				break;
+			snprintf(p, n, "%s/%s.%s", icons, name, exts[i]);
+			unlink(p);
+			free(p);
+		}
+		free(icons);
+	}
+}
+
 static int cmd_bin_remove(int argc, char **argv)
 {
 	int force = 0;
@@ -1041,6 +1070,7 @@ static int cmd_bin_remove(int argc, char **argv)
 			rc = RICE_ERR_FS;
 			goto free_targets;
 		}
+		remove_desktop_entry(home, targets[t].name);
 		ui_ok("Removed %s", targets[t].name);
 	}
 
@@ -1109,6 +1139,91 @@ static void rollback_plan_files(const struct planned_file *plan, char **backups,
 	}
 }
 
+static const char *main_exec_path(const struct planned_file *plan, size_t n, const char *bin_name)
+{
+	const char *fallback = NULL;
+	for (size_t i = 0; i < n; i++) {
+		if (!plan[i].is_exec)
+			continue;
+		if (!fallback)
+			fallback = plan[i].dst;
+		const char *b = path_basename(plan[i].dst);
+		if (b && strcmp(b, bin_name) == 0)
+			return plan[i].dst;
+	}
+	return fallback;
+}
+
+static void maybe_create_desktop_entry(const char *home, const char *bin_name,
+                                       const struct planned_file *plan, size_t n_plan,
+                                       const char *icon_url)
+{
+	if (!ui_confirm("Create a .desktop launcher entry?"))
+		return;
+
+	const char *exec_path = main_exec_path(plan, n_plan, bin_name);
+	if (!exec_path) {
+		ui_warn("no executable found for desktop entry");
+		return;
+	}
+
+	char *icon_path = NULL;
+	if (icon_url) {
+		char *icons_dir = path_join(home, ".local/share/icons");
+		if (icons_dir && mkdir_p(icons_dir) == 0) {
+			size_t nlen = strlen(bin_name) + sizeof(".png");
+			char *icon_name = malloc(nlen);
+			if (icon_name) {
+				snprintf(icon_name, nlen, "%s.png", bin_name);
+				icon_path = path_join(icons_dir, icon_name);
+				if (icon_path && download_file(icon_url, icon_path) != RICE_OK) {
+					ui_warn("failed to download icon, creating entry without icon");
+					unlink(icon_path);
+					free(icon_path);
+					icon_path = NULL;
+				}
+				free(icon_name);
+			}
+		} else {
+			ui_warn("failed to create icons directory, creating entry without icon");
+		}
+		free(icons_dir);
+	}
+
+	char *apps_dir = path_join(home, ".local/share/applications");
+	char *desk_name = NULL;
+	char *desk_path = NULL;
+	if (!apps_dir || mkdir_p(apps_dir) != 0) {
+		ui_warn("failed to create applications directory");
+		goto desk_done;
+	}
+	size_t dlen = strlen(bin_name) + 9;
+	desk_name = malloc(dlen);
+	if (!desk_name)
+		goto desk_done;
+	snprintf(desk_name, dlen, "%s.desktop", bin_name);
+	desk_path = path_join(apps_dir, desk_name);
+	if (!desk_path)
+		goto desk_done;
+	FILE *f = fopen(desk_path, "w");
+	if (!f) {
+		ui_warn("failed to write '%s'", desk_path);
+		goto desk_done;
+	}
+	fprintf(f, "[Desktop Entry]\nType=Application\nName=%s\nExec=%s\n", bin_name, exec_path);
+	if (icon_path)
+		fprintf(f, "Icon=%s\n", icon_path);
+	fprintf(f, "Categories=Utility;\n");
+	fclose(f);
+	ui_ok("Created desktop entry '%s'", desk_path);
+
+desk_done:
+	free(desk_path);
+	free(desk_name);
+	free(apps_dir);
+	free(icon_path);
+}
+
 static int install_bin_source(const char *source, const char *tag_opt, const char *name_opt)
 {
 	char *home = NULL, *local = NULL, *bins = NULL;
@@ -1125,6 +1240,7 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 	char *local_file = NULL;
 	char *resolved_tag = tag_opt ? rice_strdup(tag_opt) : NULL;
 	char *bin_name = name_opt ? rice_strdup(name_opt) : NULL;
+	char *icon_url = NULL;
 
 	/* Parse GitHub release URLs (e.g. https://github.com/owner/repo[/releases/tag/v1.0]) */
 	char *gh_repo = NULL;
@@ -1185,6 +1301,26 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 	           strncmp(source, "https://", 8) != 0 &&
 	           !file_exists(source)) {
 		gh_repo = rice_strdup(source);
+	}
+
+	/* Best-effort launcher icon: favicon of the source host */
+	const char *host = NULL;
+	if (strncmp(source, "https://", 8) == 0)
+		host = source + 8;
+	else if (strncmp(source, "http://", 7) == 0)
+		host = source + 7;
+	else if (gh_repo)
+		host = "github.com";
+	if (host) {
+		size_t hlen = strcspn(host, "/:?#");
+		if (hlen > 0) {
+			size_t ilen = strlen("https://www.google.com/s2/favicons?domain=&sz=128") + hlen + 1;
+			icon_url = malloc(ilen);
+			if (icon_url)
+				snprintf(icon_url, ilen,
+				         "https://www.google.com/s2/favicons?domain=%.*s&sz=128",
+				         (int)hlen, host);
+		}
 	}
 
 	if (strpbrk(source, "\r\n") != NULL || (resolved_tag && strpbrk(resolved_tag, "\r\n") != NULL)) {
@@ -1392,11 +1528,13 @@ static int install_bin_source(const char *source, const char *tag_opt, const cha
 			}
 		}
 		ui_ok("Installed %s (%zu file(s))", bin_name, installed_count);
+		maybe_create_desktop_entry(home, bin_name, plan, n_plan, icon_url);
 	}
 	free(backups);
 	free_plan(plan, n_plan);
 
 cleanup:
+	free(icon_url);
 	free(bin_name);
 	free(resolved_tag);
 	free(local_file);

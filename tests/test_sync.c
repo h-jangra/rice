@@ -89,7 +89,7 @@ static void test_metadata_only_pull(void)
 	char *cfg_e[] = {"git", "--git-dir", rice_dir, "config", "user.email", "t@e", NULL};
 	assert(run_process(cfg_n) == 0 && run_process(cfg_e) == 0);
 
-	/* 1. Fast-forward pull must NOT overwrite $HOME/.bashrc or create $HOME/.remote_new */
+	/* 1. Fast-forward pull updates adopted files but does not create non-adopted remote files */
 	snprintf(cmd, sizeof(cmd),
 	         "printf 'v2-remote\\n' > '%s/.bashrc' && "
 	         "printf 'remote-new\\n' > '%s/.remote_new' && "
@@ -103,7 +103,7 @@ static void test_metadata_only_pull(void)
 	char *pull_argv[] = {"./rice", "pull", NULL};
 	assert(run_process(pull_argv) == RICE_OK);
 
-	/* Verify $HOME/.bashrc is still v1 and .remote_new does not exist in $HOME */
+	/* Adopted .bashrc updates; non-adopted .remote_new stays absent from $HOME */
 	char *bashrc = path_join(home, ".bashrc");
 	char *rem_new = path_join(home, ".remote_new");
 	FILE *f = fopen(bashrc, "r");
@@ -111,16 +111,14 @@ static void test_metadata_only_pull(void)
 	char buf[64] = {0};
 	assert(fgets(buf, sizeof(buf), f) != NULL);
 	fclose(f);
-	assert(strcmp(buf, "v1\n") == 0);
+	assert(strcmp(buf, "v2-remote\n") == 0);
 	assert(file_exists(rem_new) == 0);
 
 	/* Verify HEAD and index advanced to origin/main */
 	char *idx_chk[] = {"git", "--git-dir", rice_dir, "diff-index", "--cached", "--quiet", "origin/main", NULL};
 	assert(run_process(idx_chk) == 0);
 
-	/* 2. Diverged clean merge preserves local commit and does not touch $HOME */
-	assert(unlink(bashrc) == 0);
-	assert(run_process(rs_argv) == RICE_OK); /* sync $HOME to v2 so working tree is clean */
+	/* 2. Diverged clean merge preserves local commit and updates adopted files */
 	char *loc_only = path_join(home, ".local_only");
 	write_text(loc_only, "local\n");
 	char *add_loc[] = {"./rice", "add", loc_only, NULL};
@@ -328,19 +326,9 @@ static void test_two_machine_per_machine_tracking(void)
 
 	assert(setenv("HOME", home_a, 1) == 0);
 	assert(run_process(pull_a) == RICE_OK);
-	/* Machine A's existing .bashrc is preserved on conflict; removing it allows restore */
+	/* Pull updates clean adopted files; restore is a no-op */
 	char *rs_a[] = {"./rice", "restore", NULL};
-	assert(run_process(rs_a) != RICE_OK);
-	FILE *fa_chk = fopen(a_bash, "r");
-	assert(fa_chk != NULL);
-	memset(buf, 0, sizeof(buf));
-	assert(fgets(buf, sizeof(buf), fa_chk) != NULL);
-	fclose(fa_chk);
-	assert(strcmp(buf, "a-bash-v2\n") == 0);
-
-	assert(unlink(a_bash) == 0);
-	char *inst_a_bash[] = {"./rice", "i", ".bashrc", NULL};
-	assert(run_process(inst_a_bash) == RICE_OK);
+	assert(run_process(rs_a) == RICE_OK);
 
 	FILE *fa = fopen(a_bash, "r");
 	assert(fa != NULL);

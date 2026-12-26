@@ -446,12 +446,12 @@ static void test_metadata_only_switch(void)
 	write_text(target_only, "local-conflict-must-survive\n");
 	assert(chmod(target_only, 0600) == 0);
 
-	/* Switch to 'target' — must NOT touch anything in HOME */
+	/* Switch to 'target' — update adopted files safely, keep local conflicts/untracked */
 	char *sw_target[] = {"./rice", "switch", "target", NULL};
 	assert(run_process(sw_target) == RICE_OK);
 
 	assert_file_state(bashrc, "local-modified-bashrc\n", 0600);
-	assert(file_exists(del_rc) == 0);
+	assert_file_state(del_rc, "delete-me\n", 0644);
 	assert_file_state(untr, "keep-untracked\n", 0640);
 	assert_file_state(target_only, "local-conflict-must-survive\n", 0600);
 

@@ -732,7 +732,57 @@ static int install_dir_recursive(const char *src_dir, const char *dst_dir,
     if (lstat(src_child, &st) != 0) {
       rc = RICE_ERR_FS;
     } else if (S_ISLNK(st.st_mode)) {
-      ui_warn("skipping symlink '%s'", src_child);
+      char target[PATH_MAX];
+      ssize_t n = readlink(src_child, target, sizeof(target) - 1);
+      if (n < 0) {
+        rc = RICE_ERR_FS;
+      } else {
+        target[n] = '\0';
+        if (target[0] == '/') {
+          ui_warn("skipping absolute symlink '%s'", src_child);
+        } else {
+          char *link_dst = path_join(dst_dir, ent->d_name);
+          char *joined = link_dst ? path_join(dst_dir, target) : NULL;
+          char *norm_target = joined ? path_normalize(joined) : NULL;
+          if (!link_dst || !norm_target || !path_is_within(norm_target, dst_dir)) {
+            ui_warn("skipping symlink '%s' outside destination", src_child);
+          } else {
+            int lpriv = 0;
+            rc = ensure_priv_auth(pctx, link_dst, &lpriv);
+            if (rc == RICE_OK)
+              rc = tx_backup_path(tx, link_dst, lpriv);
+            if (rc == RICE_OK) {
+              if (lpriv) {
+                char *ln_argv[] = {"sudo", "ln", "-s", "--", target, link_dst, NULL};
+                if (run_process_io(ln_argv, NULL, NULL) != 0)
+                  rc = RICE_ERR_FS;
+              } else if (symlink(target, link_dst) != 0) {
+                rc = RICE_ERR_FS;
+              }
+            }
+            if (rc == RICE_OK) {
+              (*count)++;
+              /* record created symlink for rollback */
+              if (tx->n == tx->cap) {
+                size_t ncap = tx->cap ? tx->cap * 2 : 16;
+                struct tx_item *g = realloc(tx->items, ncap * sizeof(*g));
+                if (!g) rc = RICE_ERR_GENERAL;
+                else { tx->items = g; tx->cap = ncap; }
+              }
+              if (rc == RICE_OK) {
+                tx->items[tx->n].dst = rice_strdup(link_dst);
+                tx->items[tx->n].bak = NULL;
+                tx->items[tx->n].priv = lpriv;
+                if (!tx->items[tx->n].dst) rc = RICE_ERR_GENERAL;
+                else tx->n++;
+              }
+            }
+          }
+          free(joined);
+          free(norm_target);
+          free(link_dst);
+        }
+      }
     } else if (S_ISDIR(st.st_mode)) {
       rc = install_dir_recursive(src_child, dst_child, pctx, tx, count);
     } else if (S_ISREG(st.st_mode)) {

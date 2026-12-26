@@ -1931,11 +1931,11 @@ static int switch_index_to_tree(const char *repo, const char *home, const char *
 static int restore_file_list(const char *home, const char *repo, const char *tree_ref,
                              char **files, size_t n_files, int prompt_overwrite,
                              size_t *n_restored_out);
-static int checkout_adopted_files(const char *repo, const char *home, const char *ref)
+static int checkout_adopted_files(const char *repo, const char *home, const char *ref, const char *old_ref)
 {
 	char **active = NULL;
 	size_t n_active = 0;
-	if (index_get_paths(repo, home, 0, &active, &n_active) != 0)
+	if (index_get_paths(repo, home, 1, &active, &n_active) != 0)
 		return RICE_ERR_GENERAL;
 	if (n_active == 0) {
 		free_str_list(active, n_active);
@@ -1966,13 +1966,79 @@ static int checkout_adopted_files(const char *repo, const char *home, const char
 	}
 	size_t n_restore = 0;
 	for (size_t i = 0; i < n_active; i++) {
-		if (str_list_contains(tree_files, n_tree, active[i]))
+		if (!str_list_contains(tree_files, n_tree, active[i]))
+			continue;
+		char *dst = path_join(home, active[i]);
+		if (!dst) continue;
+		struct stat st;
+		if (lstat(dst, &st) != 0) {
+			free(dst);
 			to_restore[n_restore++] = active[i];
+			continue;
+		}
+		if (!S_ISREG(st.st_mode)) {
+			free(dst);
+			to_restore[n_restore++] = active[i]; /* let restore_file_list handle conflict */
+			continue;
+		}
+		/* skip if local already matches target */
+		char *ha[] = {"hash-object", "--", dst};
+		char *local_oid = NULL;
+		if (run_git_argv(repo, home, 1, &local_oid, 3, ha) != 0 || !local_oid) { free(local_oid); free(dst); free(to_restore); free(tree_files); free(tree_out); free_str_list(active,n_active); return RICE_ERR_GENERAL; }
+		local_oid[strcspn(local_oid, "\r\n")] = '\0';
+		char spec_new[1024]; snprintf(spec_new, sizeof(spec_new), "%s:%s", ref, active[i]);
+		char *new_oid = NULL;
+		char *ra[] = {"rev-parse", "--verify", spec_new};
+		if (run_git_argv(repo, home, 1, &new_oid, 3, ra) != 0 || !new_oid) { free(local_oid); free(new_oid); free(dst); to_restore[n_restore++] = active[i]; continue; }
+		new_oid[strcspn(new_oid, "\r\n")] = '\0';
+		if (strcmp(local_oid, new_oid) == 0) { free(local_oid); free(new_oid); free(dst); continue; }
+		/* local differs from target: safe to overwrite only if local matches old ref */
+		int safe = 0;
+		if (old_ref && old_ref[0]) {
+			char spec_old[1024]; snprintf(spec_old, sizeof(spec_old), "%s:%s", old_ref, active[i]);
+			char *old_oid = NULL;
+			char *ro[] = {"rev-parse", "--verify", spec_old};
+			if (run_git_argv(repo, home, 1, &old_oid, 3, ro) == 0 && old_oid) {
+				old_oid[strcspn(old_oid, "\r\n")] = '\0';
+				if (strcmp(local_oid, old_oid) == 0) safe = 1;
+			}
+			free(old_oid);
+		}
+		free(local_oid);
+		free(new_oid);
+		free(dst);
+		if (safe) to_restore[n_restore++] = active[i];
+		/* else: local change/conflict - leave it untouched */
 	}
 
 	int rc = RICE_OK;
-	if (n_restore > 0)
-		rc = restore_file_list(home, repo, ref, to_restore, n_restore, 1, NULL);
+	if (n_restore > 0) {
+		char **co_args = calloc(3 + n_restore, sizeof(*co_args));
+		if (!co_args) { rc = RICE_ERR_GENERAL; }
+		else {
+			co_args[0] = "checkout"; co_args[1] = (char *)ref; co_args[2] = "--";
+			for (size_t i = 0; i < n_restore; i++) {
+				co_args[3+i] = path_join(home, to_restore[i]);
+				if (!co_args[3+i]) { rc = RICE_ERR_GENERAL; break; }
+			}
+			if (rc == RICE_OK) {
+				char *tmp_idx_dir = make_private_tmpdir("rice-idx");
+				char *tmp_idx = tmp_idx_dir ? path_join(tmp_idx_dir, "index") : NULL;
+				const char *old_idx = getenv("GIT_INDEX_FILE");
+				char *saved_idx_env = old_idx ? rice_strdup(old_idx) : NULL;
+				if (tmp_idx) setenv("GIT_INDEX_FILE", tmp_idx, 1);
+				if (run_git_quiet_target(repo, home, "Restoring", "dotfiles", "restore failed", (int)(3+n_restore), co_args) != 0)
+					rc = RICE_ERR_GENERAL;
+				if (saved_idx_env) { setenv("GIT_INDEX_FILE", saved_idx_env, 1); free(saved_idx_env); }
+				else unsetenv("GIT_INDEX_FILE");
+				free(tmp_idx);
+				rm_rf(tmp_idx_dir);
+				free(tmp_idx_dir);
+			}
+			for (size_t i = 0; i < n_restore; i++) free(co_args[3+i]);
+			free(co_args);
+		}
+	}
 
 	free(to_restore);
 	free(tree_files);
@@ -1993,7 +2059,7 @@ static int apply_tree_to_index(const char *repo, const char *home,
 
 	int rc = switch_index_to_tree(repo, home, branch);
 	if (rc == RICE_OK)
-		rc = checkout_adopted_files(repo, home, branch);
+		rc = checkout_adopted_files(repo, home, branch, prev_oid);
 	if (rc != RICE_OK) {
 		if (new_oid && prev_oid) {
 			char *rb[] = {"update-ref", (char *)local_ref, (char *)prev_oid};
@@ -2556,7 +2622,7 @@ int cmd_switch(int argc, char **argv)
 
 	rc = switch_index_to_tree(repo, home, branch);
 	if (rc == RICE_OK)
-		rc = checkout_adopted_files(repo, home, branch);
+		rc = checkout_adopted_files(repo, home, branch, prev_head);
 	if (rc != RICE_OK) {
 		/* Roll back HEAD and any newly created tracking branch */
 		if (prev_head && prev_head[0] != '\0') {
